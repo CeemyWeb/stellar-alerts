@@ -118,3 +118,43 @@ export async function registerIdempotency(app: FastifyInstance): Promise<void> {
     return payload;
   });
 }
+
+/** Per-route form used when idempotency should apply only to selected writes. */
+export function idempotencyHooks() {
+  return {
+    preValidation: async (request: FastifyRequest, reply: FastifyReply) => {
+      if (!MUTATION_METHODS.has(request.method)) return;
+      const raw = request.headers[IDEMPOTENCY_HEADER];
+      const key = Array.isArray(raw) ? raw[0] : raw;
+      if (!key) return;
+      if (key.length > MAX_KEY_LENGTH || !SAFE_KEY_RE.test(key)) {
+        return reply.status(400).send({ error: 'Invalid Idempotency-Key', code: 'INVALID_IDEMPOTENCY_KEY' });
+      }
+      const redisKey = buildRedisKey((request as any).user?.id, key);
+      (request as any)._idempotencyRedisKey = redisKey;
+      try {
+        const rawCached = await redis.get(redisKey);
+        if (!rawCached) return;
+        const cached = JSON.parse(rawCached) as CachedResponse;
+        return reply.status(cached.statusCode).header('Idempotency-Replayed', 'true')
+          .header('Content-Type', cached.contentType).send(cached.body);
+      } catch {
+        request.log.warn('[Idempotency] Redis unavailable; proceeding without idempotency check');
+      }
+    },
+    onSend: async (request: FastifyRequest, reply: FastifyReply, payload: unknown) => {
+      const redisKey = (request as any)._idempotencyRedisKey as string | undefined;
+      if (!redisKey || reply.statusCode < 200 || reply.statusCode >= 300) return payload;
+      const body = typeof payload === 'string' ? payload : JSON.stringify(payload);
+      const entry: CachedResponse = {
+        statusCode: reply.statusCode,
+        body,
+        contentType: String(reply.getHeader('content-type') ?? 'application/json'),
+      };
+      try { await redis.set(redisKey, JSON.stringify(entry), 'EX', ttl()); }
+      catch { request.log.warn('[Idempotency] Redis unavailable; response not cached'); }
+      return payload;
+    },
+    onResponse: async () => undefined,
+  };
+}

@@ -33,6 +33,8 @@ import { complianceEvidenceRoutes } from './modules/secops/compliance-evidence.r
 import { sep45Routes } from './modules/auth/sep45.routes';
 import { openApiOptions } from './openapi.config';
 import { loggerOptions } from './lib/logger';
+import metricsPlugin from './plugins/metrics';
+import { env } from './config/env';
 
 import { checkRedisReadiness, getRedisStatus } from './lib/redis';
 import { dbFailover } from './lib/db-failover';
@@ -111,10 +113,8 @@ export const buildApp = async () => {
 
     // Redis ping via BullMQ queue's underlying ioredis client
     try {
-      if (alertQueue && alertQueue.client) {
-        await alertQueue.client.ping();
-        checks.redis = 'ok';
-      }
+      const redisHealth = await checkRedisReadiness();
+      if (redisHealth.isReady) checks.redis = 'ok';
     } catch {
       // leave as 'error'
     }
@@ -149,7 +149,7 @@ await app.register(graphqlRoutes);
   app.register(discordInteractionsRoutes);
   app.register(secOpsIncidentsRoutes);
   app.register(complianceEvidenceRoutes);
-  app.register(sep45Routes);
+  app.register(async (instance) => sep45Routes(instance));
 
   return app;
 };

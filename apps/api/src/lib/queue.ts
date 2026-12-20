@@ -49,8 +49,15 @@ export interface AlertJobData {
   assetIssuer?: string | null;
   fromAddress: string;
   receivedAt: string;
+  requestId?: string;
+  traceparent?: string;
   /** Optional alert filter config — if provided, alerts are suppressed when rules fail */
-  filterConfig?: AlertFilterConfig;
+  filterConfig?: Record<string, unknown>;
+}
+
+interface WebhookDispatchMeta {
+  webhookId: string;
+  traceparent?: string;
 }
 
 const redisHost = process.env.REDIS_HOST || "localhost";

@@ -2,7 +2,12 @@ import crypto from 'crypto';
 
 import { prisma } from '../../lib/prisma';
 import { generateWebhookSignature } from '../../utils/webhook-signer';
-import { encryptToString, decryptFromString } from '../../utils/crypto-vault';
+import { encryptToString } from '../../utils/crypto-vault';
+import { KeyRotationManager } from '../../utils/key-rotation-manager';
+import { buildCursorWhere, CURSOR_ORDER_BY, buildCursorPage } from '../../utils/pagination';
+import { cryptoVault } from '../../utils/crypto-vault';
+import { applyWebhookPayloadTemplate } from '../../utils/payload-template';
+import { ssrfSafeFetch } from '../../utils/ssrf';
 
 export interface WebhookTestResult {
   success: boolean;
@@ -67,7 +72,8 @@ export class WebhooksService {
     console.log(`[WebhooksService] Registering webhook ${url} for user ${userId}`);
     const rawSecret = crypto.randomBytes(32).toString('hex');
     // Encrypt the secret before persisting — only the vault-encrypted form is stored
-    const secret = encryptToString(rawSecret);
+    const encryptedSecret = encryptToString(rawSecret);
+    const [iv, authTag, ciphertext] = encryptedSecret.split('.');
 
     const webhook = await prisma.webhook.create({
       data: {
@@ -76,7 +82,7 @@ export class WebhooksService {
         secretCiphertext: ciphertext,
         secretIv: iv,
         secretAuthTag: authTag,
-        keyVersion: parseInt(version, 10),
+        keyVersion: 1,
         payloadTemplate,
       },
       select: {
@@ -88,7 +94,7 @@ export class WebhooksService {
       },
     });
 
-    this.keyRotationManager.setKeyState(webhook.id, { activeSecret: secret });
+    this.keyRotationManager.setKeyState(webhook.id, { activeSecret: encryptedSecret });
 
     return {
       ...webhook,
@@ -225,14 +231,20 @@ export class WebhooksService {
     };
 
     if (webhook.payloadTemplate) {
-      rawPayload = dynamicPayloadTransformer.transform(rawPayload, webhook.payloadTemplate);
+      const transformed = applyWebhookPayloadTemplate(rawPayload, webhook.payloadTemplate);
+      if (!transformed.ok) throw new Error(`Invalid webhook payload template: ${transformed.error}`);
+      rawPayload = transformed.payload as Record<string, any>;
     }
 
     const payload = JSON.stringify(rawPayload);
 
     // Decrypt the stored vault secret before signing
-    const rawSecret = decryptFromString(webhook.secret);
+    const rawSecret = secret;
     const signature = generateWebhookSignature(payload, rawSecret);
+    const headers = {
+      'content-type': 'application/json',
+      'x-stellar-signature': signature.headerValue,
+    };
 
     try {
       const response = await ssrfSafeFetch(webhook.url, {

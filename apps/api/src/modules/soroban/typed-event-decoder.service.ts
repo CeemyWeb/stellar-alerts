@@ -2,7 +2,7 @@ import {
   ContractSpecRegistry,
   decodeContractEventPayload,
   parseContractSpecV0,
-} from '../../../../packages/shared/src/soroban/contractspec-decoder';
+} from '../../../../../packages/shared/src/soroban/contractspec-decoder';
 
 export class TypedEventDecoderService {
   private readonly specCache = new Map<string, ContractSpecRegistry>();

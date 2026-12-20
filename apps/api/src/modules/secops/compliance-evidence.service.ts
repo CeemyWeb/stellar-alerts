@@ -385,7 +385,7 @@ function resolveSigningConfig(config?: ComplianceSigningConfig): ComplianceSigni
   if (envPrivatePem) {
     const normalizedPriv = envPrivatePem.replace(/\\n/g, '\n');
     const privKeyObj = createPrivateKey(normalizedPriv);
-    const pubKeyObj = createPublicKey(privKeyObj);
+    const pubKeyObj = createPublicKey(privKeyObj.export({ type: 'pkcs8', format: 'pem' }));
     const publicKeyPem = pubKeyObj.export({ type: 'spki', format: 'pem' }).toString();
     const keyId =
       process.env.COMPLIANCE_SIGNING_KEY_ID ||
