@@ -29,6 +29,7 @@ import { graphqlRoutes } from './modules/graphql/graphql.routes';
 import { exportsRoutes } from './modules/exports/exports.routes';
 import { simulationRoutes } from './modules/simulation/simulation.routes';
 import { secOpsIncidentsRoutes } from './modules/secops/incidents.routes';
+import { complianceEvidenceRoutes } from './modules/secops/compliance-evidence.routes';
 import { sep45Routes } from './modules/auth/sep45.routes';
 import { openApiOptions } from './openapi.config';
 import { loggerOptions } from './lib/logger';
@@ -147,6 +148,7 @@ await app.register(graphqlRoutes);
   app.register(simulationRoutes);
   app.register(discordInteractionsRoutes);
   app.register(secOpsIncidentsRoutes);
+  app.register(complianceEvidenceRoutes);
   app.register(sep45Routes);
 
   return app;
