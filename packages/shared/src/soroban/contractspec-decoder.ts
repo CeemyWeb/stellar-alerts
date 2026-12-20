@@ -124,9 +124,11 @@ export function parseContractSpecV0(wasm: Uint8Array): ContractSpecRegistry {
 
   const reader = new XdrReader(Buffer.from(section));
   while (!reader.eof) {
-    const entry = xdr.ScSpecEntry.read(reader);
+    // The SDK's generated XDR reader consumes the shared XdrReader instance;
+    // its published declaration still types this argument as Buffer.
+    const entry = xdr.ScSpecEntry.read(reader as unknown as Buffer);
 
-    const kind = entry.switch().name;
+    const kind: string = entry.switch().name;
     if (kind === 'scSpecEntryFunctionV0') {
       const fn = entry.functionV0();
       const name = fn.name().toString();

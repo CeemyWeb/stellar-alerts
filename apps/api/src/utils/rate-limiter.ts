@@ -70,6 +70,10 @@ export function getRateLimitDomain(url: string): string {
   } catch {
     return url.toLowerCase();
   }
+}
+
+export class AdaptiveRateLimiter {
+  private readonly blockedUntil = new Map<string, number>();
 
   /**
    * Parse a 429 response's headers to determine how long to back off.
