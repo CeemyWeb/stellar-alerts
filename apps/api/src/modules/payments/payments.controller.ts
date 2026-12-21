@@ -98,6 +98,10 @@ export class PaymentsController {
     return reply.send({ success: true, summary });
   }
 
+  getPaymentsSummary(request: FastifyRequest, reply: FastifyReply) {
+    return this.getSummary(request, reply);
+  }
+
   /**
    * POST /payments/estimate-fee
    *

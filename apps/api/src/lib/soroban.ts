@@ -1,7 +1,133 @@
 import * as StellarSdk from 'stellar-sdk';
 import { getJson, setJson, getSacMetadataCacheKey, SAC_METADATA_TTL } from './cache';
-import { formatTokenAmount } from './stellar';
+import { decodeScAddress, decodeScAmount, formatTokenAmount } from './stellar';
 import { env } from '../config/env';
+import { prisma } from './prisma';
+import { withDeadline } from './external-request';
+import { sorobanStateService } from '../modules/soroban-state/soroban-state.service';
+import { hashMerkleLeaf, verifyMerkleProof, type MerkleProofStep } from '@stellar-alerts/shared';
+import type { EnrichedSorobanEvent, SorobanRpcEvent } from '../types/soroban-event';
+
+const MAX_ACTIVE_CONTRACTS = 1_000;
+const LEDGER_BATCH_SIZE = 100;
+
+export interface SorobanFeeEstimate {
+  success: boolean;
+  error?: string;
+  inclusionFeeStroops: string;
+  resourceFeeStroops: string;
+  rentFeeStroops: string;
+  totalFeeStroops: string;
+  totalFeeXlm: string;
+  readCount: number;
+  writeCount: number;
+  readFootprint: Array<{ key: string; durability: 'persistent' | 'temporary' }>;
+  writeFootprint: Array<{ key: string; durability: 'persistent' | 'temporary' }>;
+}
+
+export async function simulateTransaction(xdrEnvelope: string): Promise<SorobanFeeEstimate> {
+  const zero = (error?: string): SorobanFeeEstimate => ({ success: false, error,
+    inclusionFeeStroops: '100', resourceFeeStroops: '0', rentFeeStroops: '0',
+    totalFeeStroops: '0', totalFeeXlm: '0.0000000', readCount: 0, writeCount: 0,
+    readFootprint: [], writeFootprint: [] });
+  try {
+    const envelope = StellarSdk.TransactionBuilder.fromXDR(xdrEnvelope, STELLAR_NETWORK_PASSPHRASE);
+    const result: any = await sorobanServer.simulateTransaction(envelope);
+    if (result?.error) return zero(String(result.error));
+    const resourceFee = BigInt(result?.minResourceFee ?? 0);
+    const inclusionFee = BigInt((envelope as any).fee ?? 100);
+    const total = inclusionFee + resourceFee;
+    const footprint = result?.transactionData?.footprint;
+    const convert = (items: any[] = []) => items.map((entry) => ({
+      key: entry.toXDR('base64'),
+      durability: entry.switch?.().name === 'temporary' ? 'temporary' as const : _detectDurability(entry),
+    }));
+    const readFootprint = convert(footprint?.readOnly);
+    const writeFootprint = convert(footprint?.readWrite);
+    return { success: true, inclusionFeeStroops: inclusionFee.toString(),
+      resourceFeeStroops: resourceFee.toString(), rentFeeStroops: (resourceFee * 30n / 100n).toString(),
+      totalFeeStroops: total.toString(), totalFeeXlm: `${total / 10_000_000n}.${(total % 10_000_000n).toString().padStart(7, '0')}`,
+      readCount: readFootprint.length, writeCount: writeFootprint.length, readFootprint, writeFootprint };
+  } catch (error) { return zero(error instanceof Error ? error.message : String(error)); }
+}
+
+export interface ParsedFlashLoanAlert {
+  txHash: string; ledgerSeq?: number; contractId: string; borrowedAsset: string; borrowedAmount: string;
+  feeAmount: string; netArbitrageProfit: string;
+}
+
+function humanAmount(value: unknown): string {
+  const n = Number(value ?? 0) / 10_000_000;
+  return Number.isFinite(n) ? String(Number(n.toFixed(7))) : '0';
+}
+
+export class FlashLoanDetector {
+  detect(input: { txHash: string; ledgerSeq?: number; operations: any[] }): ParsedFlashLoanAlert | null {
+    const borrow = input.operations.find((x) => /borrow|flash_loan/.test(String(x.type)));
+    const repay = input.operations.find((x) => /repay/.test(String(x.type)));
+    if (!borrow || !repay || Number(repay.amount) < Number(borrow.amount)) return null;
+    return { txHash: input.txHash, ledgerSeq: input.ledgerSeq, contractId: borrow.contractId ?? '', borrowedAsset: borrow.asset,
+      borrowedAmount: humanAmount(borrow.amount), feeAmount: humanAmount(repay.fee ?? Number(repay.amount) - Number(borrow.amount)),
+      netArbitrageProfit: humanAmount(repay.profit ?? Number(repay.amount) - Number(borrow.amount) - Number(repay.fee ?? 0)) };
+  }
+
+  detectFromEvents(events: any[], txHash: string, ledgerSeq?: number): ParsedFlashLoanAlert | null {
+    const operations = events.map((event) => {
+      const value = event.value ?? {};
+      const type = String(event.topic?.[0] ?? '');
+      return { type, contractId: event.contractId, asset: value.asset ?? value.token_in, amount: value.amount ?? value.amount_in,
+        fee: value.fee ?? value.flash_fee, profit: value.profit ?? value.arbitrage_profit ?? value.net_profit };
+    });
+    return this.detect({ txHash, ledgerSeq, operations });
+  }
+}
+
+export const flashLoanDetector = new FlashLoanDetector();
+
+export interface ParsedStakingRewardEvent {
+  account: string; rewardToken: string; poolContractId: string; amount: string;
+  epoch?: number; ledgerSeq?: number; txHash?: string;
+}
+
+export function parseStakingRewardEvent(event: any): ParsedStakingRewardEvent | null {
+  const value = event?.value ?? {};
+  const topic = String(event?.topic?.[0] ?? '').toLowerCase();
+  const rawAmount = Number(value.amount ?? value.reward_amount ?? 0);
+  if (!/reward|distribut|yield/.test(topic) || !Number.isFinite(rawAmount) || rawAmount <= 0) return null;
+  return { account: value.account ?? value.to, rewardToken: value.reward_token ?? value.rewardToken ?? '',
+    poolContractId: value.pool_contract_id ?? event.contractId ?? '', amount: humanAmount(rawAmount),
+    epoch: value.epoch, ledgerSeq: event.ledgerSeq ?? event.ledger, txHash: event.txHash ?? event.transactionHash };
+}
+
+export class StakingRewardTracker {
+  private accounts = new Map<string, number>();
+  private pools = new Map<string, number>();
+  processEventBatch(events: any[]) {
+    return events.flatMap((event) => {
+      const parsed = parseStakingRewardEvent(event);
+      if (!parsed) return [];
+      const amount = Number(parsed.amount);
+      const accountKey = `${parsed.account}:${parsed.rewardToken}`;
+      const poolKey = `${accountKey}:${parsed.poolContractId}`;
+      const poolCumulative = (this.pools.get(poolKey) ?? 0) + amount;
+      this.pools.set(poolKey, poolCumulative);
+      this.accounts.set(accountKey, (this.accounts.get(accountKey) ?? 0) + amount);
+      return [{ event: parsed, poolCumulativeAmount: String(Number(poolCumulative.toFixed(7))) }];
+    });
+  }
+  getCumulativeYield(account: string, rewardToken: string) { return String(Number((this.accounts.get(`${account}:${rewardToken}`) ?? 0).toFixed(7))); }
+  getCumulativeYieldByPool(account: string, pool: string, rewardToken: string) { return String(Number((this.pools.get(`${account}:${rewardToken}:${pool}`) ?? 0).toFixed(7))); }
+}
+export const stakingRewardTracker = new StakingRewardTracker();
+
+function _detectDurability(key: unknown): 'persistent' | 'temporary' {
+  try {
+    const xdrKey = key as { contractData: () => { durability: () => { name: string } } };
+    return xdrKey.contractData().durability().name === 'temporary' ? 'temporary' : 'persistent';
+  } catch {
+    return 'persistent';
+  }
+}
 
 const SOROBAN_RPC_URL = process.env.SOROBAN_RPC_URL || 'https://soroban-testnet.stellar.org';
 const STELLAR_NETWORK_PASSPHRASE =

@@ -48,7 +48,7 @@ export const createGrpcServer = (port: number = 50051, options: GrpcServerOption
     });
   }
 
-  function createStreamBuffer<T extends { cursor?: string }>(call: any, cleanup: () => void) {
+  function createStreamBuffer<T extends Record<string, unknown> & { cursor?: string }>(call: any, cleanup: () => void) {
     const buffer = new BoundedBackpressureBuffer<T>({
       maxSize: maxBufferSize,
       getCursor: (item) => item.cursor,
