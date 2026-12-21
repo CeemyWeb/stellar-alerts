@@ -1,4 +1,5 @@
 import React, { useState, useMemo } from 'react';
+import Link from 'next/link';
 import { PaymentDTO, filterPayments, extractAvailableAssets } from '@stellar-alerts/shared';
 
 interface PaymentTableProps {
@@ -228,6 +229,7 @@ export const PaymentTable: React.FC<PaymentTableProps> = ({ payments = [], isLoa
                 <th className="py-3.5 px-4">Asset</th>
                 <th className="py-3.5 px-4">Sender Address</th>
                 <th className="py-3.5 px-4">Tx Hash</th>
+                <th className="py-3.5 px-4">Details</th>
                 <th className="py-3.5 px-4">Receipt</th>
               </tr>
             </thead>
@@ -266,6 +268,15 @@ export const PaymentTable: React.FC<PaymentTableProps> = ({ payments = [], isLoa
                       <span>{payment.txHash ? `${payment.txHash.substring(0, 8)}...` : 'View Tx'}</span>
                       <span className="text-[10px]">↗</span>
                     </a>
+                  </td>
+                  <td className="py-3.5 px-4 whitespace-nowrap">
+                    <Link
+                      href={`/transactions/${encodeURIComponent(payment.txHash)}`}
+                      aria-label={`Inspect transaction ${payment.txHash}`}
+                      className="px-2.5 py-1 rounded-md text-xs font-medium bg-cyan-500/10 hover:bg-cyan-500/20 text-cyan-300 border border-cyan-500/30 transition-colors"
+                    >
+                      Inspect
+                    </Link>
                   </td>
                   <td className="py-3.5 px-4 whitespace-nowrap">
                     <a

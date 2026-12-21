@@ -1,4 +1,5 @@
 import { prisma, prismaRead } from '../../lib/prisma';
+import { workspaceWalletService } from './workspace-wallet.service';
 import { verifyZkProof } from '../../utils/zkp-verifier';
 import {
   buildCursorWhere,
@@ -40,6 +41,14 @@ export class WalletsService {
           label,
         },
       });
+      const workspace = await prisma.workspace?.findFirst({
+        where: { ownerId: targetUserId },
+        orderBy: { createdAt: 'asc' },
+        select: { id: true },
+      });
+      if (workspace) {
+        await workspaceWalletService.syncUserWallets(workspace.id, targetUserId);
+      }
       return wallet;
     } catch (error: any) {
       if (error.code === 'P2002') {

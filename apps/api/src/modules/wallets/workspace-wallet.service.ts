@@ -11,6 +11,23 @@ export interface SubscribeWalletInput {
 }
 
 export class WorkspaceWalletService {
+  async syncUserWallets(workspaceId: string, userId: string) {
+    const wallets = await prisma.wallet.findMany({
+      where: { userId },
+      select: { publicKey: true, label: true },
+      orderBy: { createdAt: 'asc' },
+    });
+    const subscriptions = [];
+    for (const wallet of wallets) {
+      subscriptions.push(await this.subscribeAddress({
+        workspaceId,
+        publicKey: wallet.publicKey,
+        ...(wallet.label ? { label: wallet.label } : {}),
+      }));
+    }
+    return subscriptions;
+  }
+
   async subscribeAddress(input: SubscribeWalletInput) {
     if (!StrKey.isValidEd25519PublicKey(input.publicKey)) {
       throw new ValidationError('Invalid Stellar G... public key.', {

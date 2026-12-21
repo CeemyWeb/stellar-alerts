@@ -29,6 +29,11 @@ vi.mock('../../../lib/prisma', () => ({
       upsert: vi.fn(),
       findUnique: vi.fn(),
     },
+    workspace: {
+      findFirst: vi.fn(),
+      create: vi.fn(),
+    },
+    wallet: { findMany: vi.fn().mockResolvedValue([]) },
   },
 }));
 
@@ -63,6 +68,7 @@ describe('AuthService', () => {
 
       const mockUser = { id: 'user_cuid_123', email, createdAt: new Date() };
       (prisma.user.upsert as any).mockResolvedValue(mockUser);
+      (prisma.workspace.findFirst as any).mockResolvedValue({ id: 'workspace-1' });
 
       const result = await authService.verifyMagicLink(magicToken);
 
@@ -71,7 +77,7 @@ describe('AuthService', () => {
         update: {},
         create: { email },
       });
-      expect(result.user).toEqual({ id: mockUser.id, email: mockUser.email });
+      expect(result.user).toEqual({ id: mockUser.id, email: mockUser.email, workspaceId: 'workspace-1' });
       expect(typeof result.token).toBe('string');
     });
 
@@ -90,6 +96,7 @@ describe('AuthService', () => {
         email: 'user@stellar.org',
         wallets: [],
         notifyPrefs: null,
+        workspaces: [],
       };
 
       (prisma.user.findUnique as any).mockResolvedValue(mockUser);
@@ -98,7 +105,7 @@ describe('AuthService', () => {
       expect(user).toEqual(mockUser);
       expect(prisma.user.findUnique).toHaveBeenCalledWith({
         where: { id: userId },
-        include: { wallets: true, notifyPrefs: true },
+        include: { wallets: true, notifyPrefs: true, workspaces: { select: { id: true }, orderBy: { createdAt: 'asc' } } },
       });
     });
 

@@ -6,6 +6,7 @@ import { generateLedgerStatementPdf } from '../../utils/pdf-generator';
 import { generateTransactionReceiptPdf } from '../../utils/receipt-generator';
 import { prismaRead, prisma } from '../../lib/prisma';
 import { paymentsService } from './payments.service';
+import { transactionInspectorService } from './transaction-inspector.service';
 import { CursorError, cursorSchema, limitSchema } from '../../utils/pagination';
 import { AuthenticationError, AuthorizationError, NotFoundError, ValidationError, zodValidationError } from '../../lib/errors';
 
@@ -47,7 +48,27 @@ const estimateFeeBodySchema = z.object({
   xdrEnvelope: z.string().min(1, 'xdrEnvelope is required'),
 });
 
+const transactionDetailParamsSchema = z.object({ txHash: z.string().min(1) });
+const transactionDetailQuerySchema = z.object({ workspaceId: z.string().min(1).optional() });
+
 export class PaymentsController {
+  async getTransactionDetail(request: FastifyRequest, reply: FastifyReply) {
+    if (!request.user) throw new AuthenticationError('User not authenticated');
+    const params = transactionDetailParamsSchema.safeParse(request.params);
+    if (!params.success) throw zodValidationError(params, 'Invalid transaction hash');
+    const query = transactionDetailQuerySchema.safeParse(request.query);
+    if (!query.success) throw zodValidationError(query, 'Invalid workspace');
+
+    const headerValue = request.headers['x-workspace-id'];
+    const workspaceId = query.data.workspaceId ?? (Array.isArray(headerValue) ? headerValue[0] : headerValue);
+    if (!workspaceId) throw new ValidationError('An active workspace is required.', undefined, 'WORKSPACE_REQUIRED');
+
+    const txHash = normalizeTransactionHash(params.data.txHash);
+    if (!txHash) throw new ValidationError('Invalid Stellar transaction hash.');
+    const transaction = await transactionInspectorService.getTransactionDetail(request.user.id, txHash, workspaceId);
+    return reply.send({ success: true, transaction });
+  }
+
   async getPayments(request: FastifyRequest, reply: FastifyReply) {
     const parsed = getPaymentsSchema.safeParse(request.query);
     if (!parsed.success) {
