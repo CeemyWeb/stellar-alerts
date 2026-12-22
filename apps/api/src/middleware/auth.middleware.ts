@@ -2,6 +2,7 @@ import { FastifyRequest, FastifyReply } from 'fastify';
 import { verifyToken, UserPayload } from '../utils/jwt';
 import { isTokenRevoked } from '../lib/tokenBlocklist';
 import { isFamilyRevoked } from '../lib/session-manager';
+import { redisCache } from '../lib/redis';
 import { AuthenticationError } from '../lib/errors';
 
 declare module 'fastify' {
@@ -59,6 +60,19 @@ export async function authenticateHook(request: FastifyRequest, reply: FastifyRe
     } catch (famErr: any) {
       if (famErr instanceof AuthenticationError) throw famErr;
       request.log.error(`[Auth] Family revocation check failed: ${famErr.message}`);
+    }
+  }
+
+  // Check user-level SCIM deprovisioning revocation flag (#1147)
+  if (decoded.id) {
+    try {
+      const userRevoked = await redisCache.get(`auth:user_revoked:${decoded.id}`);
+      if (userRevoked !== null) {
+        throw new AuthenticationError('Account has been deprovisioned. Please contact your workspace administrator.', 'USER_DEPROVISIONED');
+      }
+    } catch (revErr: any) {
+      if (revErr instanceof AuthenticationError) throw revErr;
+      request.log.error(`[Auth] User revocation check failed: ${revErr.message}`);
     }
   }
 
