@@ -35,9 +35,10 @@ import { exportsRoutes } from "./modules/exports/exports.routes";
 import { simulationRoutes } from "./modules/simulation/simulation.routes";
 import { adminRoutes } from "./modules/admin/admin.routes";
 import { auditRoutes } from "./modules/audit/audit.routes";
-import { clientDirectoryRoutes } from "./modules/freelancer/client-directory.routes";
-import { taxPackRoutes } from "./modules/exports/tax-pack.routes";
-import { scimRoutes } from "./modules/scim/scim.routes";
+import { corridorBenchmarkRoutes } from "./modules/merchant/corridor-benchmark.routes";
+import { merchantRefundRoutes } from "./modules/merchant/refund.routes";
+import { dataGovernanceRoutes } from "./modules/workspaces/data-governance.routes";
+import { oidcSsoRoutes } from "./modules/workspaces/oidc-sso.routes";
 import { openApiOptions } from "./openapi.config";
 import { loggerOptions } from "./lib/logger";
 import { horizonPool } from "./lib/horizon-pool";
@@ -292,9 +293,10 @@ export const buildApp = async () => {
   app.register(wasmAnalyzerRoutes);
   app.register(adminRoutes);
   app.register(auditRoutes);
-  app.register(clientDirectoryRoutes);
-  app.register(taxPackRoutes);
-  app.register(scimRoutes);
+  app.register(corridorBenchmarkRoutes);
+  app.register(merchantRefundRoutes);
+  app.register(dataGovernanceRoutes);
+  app.register(oidcSsoRoutes);
 
   return app;
 };
