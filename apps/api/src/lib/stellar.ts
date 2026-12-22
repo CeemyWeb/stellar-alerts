@@ -27,6 +27,16 @@ export interface DecodedStellarAsset {
   assetIssuer: string | null;
 }
 
+export interface HorizonClaimableBalanceRecord {
+  id: string;
+  asset: string;
+  amount: string;
+  sponsor: string;
+  createdAt: string;
+  lastModifiedLedger: number;
+  claimants: Array<{ destination: string; predicate: unknown }>;
+}
+
 export interface SacTransfer {
   contractId: string;
   assetCode: string | null;
@@ -593,6 +603,210 @@ export const stellar = {
       return [];
     }
   },
+  // Newest operation paging token for an account, used to baseline a cursor.
+  // `ok: false` means Horizon could not be reached; `token: null` means the
+  // account has no operations yet.
+  async getLatestOperationPagingToken(
+    publicKey: string,
+    options: { timeoutMs?: number; signal?: AbortSignal } = {},
+  ): Promise<{ ok: boolean; token: string | null }> {
+    if (!publicKey || !StellarSdk.StrKey.isValidEd25519PublicKey(publicKey)) {
+      return { ok: false, token: null };
+    }
+    try {
+      const page = await withDeadline(
+        () => server.operations().forAccount(publicKey).order('desc').limit(1).call(),
+        options.timeoutMs ?? env.HORIZON_REQUEST_TIMEOUT_MS,
+        options.signal,
+        'Horizon',
+      );
+      return { ok: true, token: page.records[0]?.paging_token ?? null };
+    } catch (error: any) {
+      console.warn(`[Stellar] Error fetching latest operation for ${publicKey}:`, error?.message || error);
+      return { ok: false, token: null };
+    }
+  },
+
+  // All operation types (not just payments) recorded after a paging token,
+  // oldest first. Used by the trustline sentinel, which needs change_trust,
+  // clawback and set_trust_line_flags records.
+  async getAccountOperationsSince(
+    publicKey: string,
+    cursor: string,
+    limit: number = 100,
+    options: { timeoutMs?: number; signal?: AbortSignal; includeTransactions?: boolean } = {},
+  ): Promise<{ ok: boolean; records: any[] }> {
+    if (!publicKey || !StellarSdk.StrKey.isValidEd25519PublicKey(publicKey)) {
+      return { ok: false, records: [] };
+    }
+    try {
+      const page = await withDeadline(
+        () => {
+          const builder = server.operations().forAccount(publicKey).cursor(cursor).order('asc').limit(limit);
+          // Embeds each operation's transaction as `transaction_attr`.
+          return (options.includeTransactions ? builder.join('transactions') : builder).call();
+        },
+        options.timeoutMs ?? env.HORIZON_REQUEST_TIMEOUT_MS,
+        options.signal,
+        'Horizon',
+      );
+      return { ok: true, records: page.records };
+    } catch (error: any) {
+      console.warn(`[Stellar] Error fetching operations for ${publicKey}:`, error?.message || error);
+      return { ok: false, records: [] };
+    }
+  },
+
+  // An account's data subentries as name -> base64 value; null if unavailable.
+  async getAccountDataEntries(
+    publicKey: string,
+    options: { timeoutMs?: number; signal?: AbortSignal } = {},
+  ): Promise<Record<string, string> | null> {
+    if (!publicKey || !StellarSdk.StrKey.isValidEd25519PublicKey(publicKey)) {
+      return null;
+    }
+    try {
+      const account = await withDeadline(
+        () => server.accounts().accountId(publicKey).call(),
+        options.timeoutMs ?? env.HORIZON_REQUEST_TIMEOUT_MS,
+        options.signal,
+        'Horizon',
+      );
+      return (account.data_attr ?? {}) as Record<string, string>;
+    } catch (error: unknown) {
+      console.warn(
+        `[Stellar] Error fetching data entries for ${publicKey}:`,
+        error instanceof Error ? error.message : error,
+      );
+      return null;
+    }
+  },
+
+  async getTransactionMemo(hash: string) {
+    const transaction = await withDeadline(
+      () => server.transactions().transaction(hash).call(),
+      env.HORIZON_REQUEST_TIMEOUT_MS,
+      undefined,
+      'Horizon',
+    );
+    return { memo: transaction.memo, type: transaction.memo_type };
+  },
+
+  // Whether a transaction hash is on the ledger. Throws on anything but a 404,
+  // so a Horizon outage is never mistaken for "this transaction does not exist".
+  async isTransactionOnLedger(
+    hash: string,
+    options: { timeoutMs?: number; signal?: AbortSignal } = {},
+  ): Promise<boolean> {
+    try {
+      await withDeadline(
+        () => server.transactions().transaction(hash).call(),
+        options.timeoutMs ?? env.HORIZON_REQUEST_TIMEOUT_MS,
+        options.signal,
+        'Horizon',
+      );
+      return true;
+    } catch (error: unknown) {
+      const status = (error as { response?: { status?: number } }).response?.status;
+      if (error instanceof StellarSdk.NotFoundError || status === 404) return false;
+      throw error;
+    }
+  },
+
+  // Claimable balances an account is a claimant of (asset, amount and claimant list).
+  async getClaimableBalancesForClaimant(
+    publicKey: string,
+    options: { timeoutMs?: number; signal?: AbortSignal } = {},
+  ): Promise<Array<{ id: string; claimants: string[]; assetCode: string; assetIssuer?: string; amount?: string }>> {
+    if (!publicKey || !StellarSdk.StrKey.isValidEd25519PublicKey(publicKey)) {
+      return [];
+    }
+    try {
+      const page: any = await withDeadline(
+        () => (server.claimableBalances() as any).claimant(publicKey).limit(200).call(),
+        options.timeoutMs ?? env.HORIZON_REQUEST_TIMEOUT_MS,
+        options.signal,
+        'Horizon',
+      );
+      return (page.records as any[]).map((record) => {
+        const [code, issuer] = String(record.asset ?? '').split(':');
+        return {
+          id: record.id,
+          claimants: (record.claimants ?? []).map((claimant: any) => claimant.destination),
+          assetCode: issuer ? code : 'XLM',
+          assetIssuer: issuer || undefined,
+          amount: record.amount,
+        };
+      });
+    } catch (error: any) {
+      console.warn(`[Stellar] Error fetching claimable balances for ${publicKey}:`, error?.message || error);
+      return [];
+    }
+  },
+
+  /**
+   * Claimable balances an account can claim, preserving each claimant's raw
+   * Horizon predicate tree (unconditional / abs_before / rel_before / not /
+   * and / or). `getClaimableBalancesForClaimant` intentionally flattens the
+   * claimant list, so this variant exists for the claimable-balance watcher,
+   * which needs the predicates to compute exact claim windows.
+   */
+  async getClaimableBalancesWithPredicates(
+    publicKey: string,
+    options: { timeoutMs?: number; signal?: AbortSignal } = {},
+  ): Promise<HorizonClaimableBalanceRecord[]> {
+    if (!publicKey || !StellarSdk.StrKey.isValidEd25519PublicKey(publicKey)) {
+      return [];
+    }
+    try {
+      const page: any = await withDeadline(
+        () => (server.claimableBalances() as any).claimant(publicKey).limit(200).call(),
+        options.timeoutMs ?? env.HORIZON_REQUEST_TIMEOUT_MS,
+        options.signal,
+        'Horizon',
+      );
+
+      return (page.records as any[]).map((record) => ({
+        id: record.id,
+        asset: record.asset,
+        amount: record.amount,
+        sponsor: record.sponsor ?? '',
+        // Horizon does not expose a separate creation timestamp for claimable
+        // balances; `rel_before` is anchored to when the entry was last
+        // modified, which is the creation ledger for an unclaimed balance.
+        createdAt: record.last_modified_time ?? new Date().toISOString(),
+        lastModifiedLedger: record.last_modified_ledger ?? 0,
+        claimants: (record.claimants ?? []).map((claimant: any) => ({
+          destination: claimant.destination,
+          predicate: claimant.predicate,
+        })),
+      }));
+    } catch (error: any) {
+      console.warn(`[Stellar] Error fetching claimable balances for ${publicKey}:`, error?.message || error);
+      return [];
+    }
+  },
+
+  // Operations that touched a claimable balance. Horizon still serves these
+  // after the balance is claimed or clawed back.
+  async getClaimableBalanceOperations(
+    balanceId: string,
+    options: { timeoutMs?: number; signal?: AbortSignal } = {},
+  ): Promise<any[]> {
+    try {
+      const page: any = await withDeadline(
+        () => (server.operations() as any).forClaimableBalance(balanceId).order('desc').limit(20).call(),
+        options.timeoutMs ?? env.HORIZON_REQUEST_TIMEOUT_MS,
+        options.signal,
+        'Horizon',
+      );
+      return page.records;
+    } catch (error: any) {
+      console.warn(`[Stellar] Error fetching operations for claimable balance ${balanceId}:`, error?.message || error);
+      return [];
+    }
+  },
+
   // Helper to fetch recent payments for a given account
   async getRecentPayments(
     publicKey: string,

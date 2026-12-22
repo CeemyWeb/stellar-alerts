@@ -33,7 +33,6 @@ export interface components {
             publicSignals?: string[];
         };
         CreateWebhookInput: {
-            /** Format: uri */
             url: string;
             payloadTemplate?: string;
         };
@@ -292,6 +291,23 @@ export interface components {
             /** @enum {string} */
             band?: "SAFE" | "LOW" | "MODERATE" | "HIGH" | "CRITICAL";
             sourceAccount?: string;
+        };
+        DeliveryActivityIdParams: {
+            id: string;
+        };
+        ListDeliveryActivityQuery: {
+            /** Format: date-time */
+            from?: string;
+            /** Format: date-time */
+            to?: string;
+            channel?: string;
+            walletId?: string;
+            /** @enum {string} */
+            status?: "queued" | "retrying" | "delivered" | "quarantined" | "terminal_failure" | "suppressed" | "skipped" | "pending" | "in_progress" | "failed" | "exhausted";
+            q?: string;
+            /** @default 20 */
+            limit: number;
+            cursor?: string;
         };
     };
     responses: never;

@@ -10,9 +10,13 @@ import { webhooksService } from '../modules/webhooks/webhooks.service';
 import { dispatchWhatsAppAlert, WhatsAppInvalidNumberError } from '../utils/whatsapp';
 import { prisma } from './prisma';
 import { createLogger } from './logger';
-import { publishDeliveryEvent } from './realtime';
+import { publishAlertEvent, publishDeliveryEvent } from './realtime';
 import { deliverWithIdempotency } from './delivery';
 import { instrumentedWebhookFetch } from './webhook-telemetry';
+import {
+  createGuardedTransport,
+  type GuardedTransport,
+} from '../workers/dispatcher/transport-guard';
 import { persistDeadLetter } from './dead-letter';
 import { ssrfSafeFetch, validateUrlForSsrf } from '../utils/ssrf';
 import { decryptPersonalField } from '../utils/privacy';
@@ -24,8 +28,14 @@ import { dispatchSlackAlert, isValidSlackWebhookUrl } from '../utils/slack';
 import { dispatchPushNotification, PushNotificationData } from '../utils/push-protocol';
 import { classifyWorkerError, getWorkerMaxAttempts, PermanentWorkerError } from './worker-retry-policy';
 import { QueueLaneManager, QueueLane, resolveLaneForAlert } from './queue-lanes';
+import type { FilterRuleGroup } from './rules-engine';
+import { DiskSpilloverQueue, type SpilloverJob } from './queue/disk-spillover';
+import type { AmlRiskAssessment } from '@stellar-alerts/shared';
+import type { ThreatIntelAlertDetails } from '../modules/secops/threat-intel.types';
 
 const queueLog = createLogger({ module: 'Queue' });
+
+export type AlertFilterConfig = FilterRuleGroup;
 
 export interface AlertJobData {
   paymentId: string;
@@ -36,10 +46,44 @@ export interface AlertJobData {
   assetIssuer?: string | null;
   fromAddress: string;
   receivedAt: string;
+  /** Correlation ID propagated from the originating HTTP request, if any. */
+  requestId?: string;
+  /** W3C traceparent propagated across BullMQ into webhook dispatch spans. */
+  traceparent?: string;
   /** Optional alert filter config — if provided, alerts are suppressed when rules fail */
   filterConfig?: AlertFilterConfig;
   /** Severity classification used to route the job into a priority lane */
   severity?: string;
+  /**
+   * AML risk assessment for the payment source (#928). Present when the local
+   * flagged-address list produced a match, so downstream channels can surface
+   * the reasons alongside the alert.
+   */
+  amlRisk?: AmlRiskAssessment;
+  /**
+   * Non-payment alert classification carried through the payment-alert
+   * pipeline, e.g. 'THREAT_INTEL_MATCH' (#1159). Absent for ordinary
+   * payment alerts.
+   */
+  alertType?: string;
+  /** Threat-intel indicator that matched this payment (alertType THREAT_INTEL_MATCH). */
+  threatIntel?: ThreatIntelAlertDetails;
+}
+
+/**
+ * BullMQ job id for an alert. Typed alerts (e.g. THREAT_INTEL_MATCH) about a
+ * payment must not collide with that payment's own `payment-<txHash>` job,
+ * which BullMQ would otherwise treat as a duplicate and drop.
+ */
+export function alertJobId(data: Pick<AlertJobData, 'txHash' | 'walletId' | 'alertType'>): string {
+  if (!data.alertType) return `payment-${data.txHash}`;
+  const type = data.alertType.toLowerCase().replace(/[^a-z0-9_-]/g, '_');
+  return `${type}-${data.walletId}-${data.txHash}`;
+}
+
+interface WebhookDispatchMeta {
+  webhookId: string;
+  traceparent?: string;
 }
 
 const redisHost = process.env.REDIS_HOST || "localhost";
@@ -51,7 +95,7 @@ export let alertQueue: Queue<AlertJobData> | null = null;
 export let dlqQueue: Queue<AlertJobData> | null = null;
 export let alertQueueEvents: QueueEvents | null = null;
 export let alertWorker: Worker<AlertJobData> | null = null;
-export let queueLaneManager: QueueLaneManager | null = null;
+export let queueLaneManager: QueueLaneManager<AlertJobData> | null = null;
 
 export const circuitBreakers = new Map<string, CircuitBreaker<any>>();
 
@@ -145,12 +189,43 @@ async function assertBotIsChannelAdmin(botToken: string, chatId: string): Promis
 const WEBHOOK_LOG_RESPONSE_LIMIT = 5000;
 const WEBHOOK_LOG_PAYLOAD_LIMIT = 10000;
 
-async function readWebhookResponseBody(response: Response): Promise<string> {
+async function readWebhookResponseBody(response: { text(): Promise<string> }): Promise<string> {
   try {
     return (await response.text()).substring(0, WEBHOOK_LOG_RESPONSE_LIMIT);
   } catch {
     return "";
   }
+}
+
+/**
+ * Adapts the instrumented node-http transport to the guard's transport
+ * interface. The guard owns redirect policy (manual redirects, SSRF
+ * re-validation, quarantine); `instrumentedWebhookFetch` owns per-phase
+ * telemetry and the mid-transfer size/rate limits. Keeping the adapter here
+ * avoids a circular import between the two modules.
+ */
+function createInstrumentedGuardTransport(
+  meta?: { webhookId?: string; traceparent?: string },
+): GuardedTransport {
+  return async (url, init) => {
+    const response = await instrumentedWebhookFetch(url, {
+      method: init.method,
+      headers: init.headers,
+      body: init.body,
+      timeoutMs: init.timeoutMs,
+      webhookId: meta?.webhookId,
+      traceparent: meta?.traceparent,
+    });
+    return {
+      status: response.status,
+      ok: response.ok,
+      headers: response.headers,
+      // The instrumented transport already buffered (and size/rate-limited)
+      // the body, so no Web Stream is exposed here; the guard falls back to
+      // checking the buffered text for its final size cap.
+      text: () => response.text(),
+    };
+  };
 }
 
 export async function getOrCreateCircuitBreaker(
@@ -162,22 +237,27 @@ export async function getOrCreateCircuitBreaker(
 
   const breaker: CircuitBreaker<any> = new CircuitBreaker(
     async (url: string, payload: string, headers: Record<string, string>, meta?: WebhookDispatchMeta) => {
-      // Routed through the instrumented transport so every attempt contributes
-      // DNS / TCP / TLS / TTFB / response-stream spans and histograms, and so
-      // the subscriber receives a W3C traceparent it can join.
-      const response = await instrumentedWebhookFetch(url, {
+      // Routed through the transport guard so redirects are handled manually
+      // and every hop is re-validated against the SSRF policy, then through
+      // the instrumented node-http transport for per-phase telemetry and
+      // mid-transfer size/rate limits. The initial URL was already validated
+      // in `dispatchWebhookAndLog`, so only redirect hops need re-validation.
+      const guardedFetch = createGuardedTransport({
+        transport: createInstrumentedGuardTransport(meta),
+        validateInitialUrl: false,
+      });
+      const response = await guardedFetch(url, {
         method: "POST",
         headers,
         body: payload,
         timeoutMs: env.WEBHOOK_TIMEOUT_MS,
-        webhookId: meta?.webhookId,
-        traceparent: meta?.traceparent,
+        redirect: 'manual',
       });
 
       if (response.status === 429) {
         const error = new Error(`Rate limited: ${response.status}`) as Error & {
           statusCode?: number;
-          headers?: Headers;
+          headers?: Pick<Headers, 'get'>;
           responseBody?: string;
         };
         error.statusCode = 429;
@@ -592,7 +672,7 @@ try {
   dlqQueue = new Queue<AlertJobData>('payment-alerts-dlq', { connection });
   alertQueueEvents = new QueueEvents('payment-alerts', { connection });
 
-  queueLaneManager = new QueueLaneManager({
+  queueLaneManager = new QueueLaneManager<AlertJobData>({
     connection,
     defaultJobOptions: {
       attempts: getWorkerMaxAttempts(),
@@ -618,6 +698,9 @@ try {
   );
 
   registerRedisCleanupTask(async () => {
+    // Closed first so its final flush happens while the queues still exist.
+    if (alertSpillover) await alertSpillover.close().catch(() => {});
+    alertSpillover = null;
     if (alertWorker) await alertWorker.close().catch(() => {});
     if (alertQueueEvents) await alertQueueEvents.close().catch(() => {});
     if (alertQueue) await alertQueue.close().catch(() => {});
@@ -692,6 +775,200 @@ export async function failedJobHandler({ jobId, failedReason }: { jobId?: string
   }
 }
 
+export interface DlqRetryOptions {
+  ids?: string[];
+  limit?: number;
+}
+
+export interface DlqPurgeOptions {
+  after?: Date | string;
+  before?: Date | string;
+  olderThanDays?: number;
+  limit?: number;
+}
+
+function normalizeDlqLimit(limit: number | undefined, fallback: number): number {
+  if (limit === undefined) return fallback;
+  if (!Number.isInteger(limit) || limit <= 0) {
+    throw new Error('limit must be a positive integer');
+  }
+  return Math.min(limit, 1000);
+}
+
+function parseDlqDate(value: Date | string | undefined, field: string): number | undefined {
+  if (value === undefined) return undefined;
+  const timestamp = value instanceof Date ? value.getTime() : new Date(value).getTime();
+  if (!Number.isFinite(timestamp)) {
+    throw new Error(`Invalid ${field} date`);
+  }
+  return timestamp;
+}
+
+function dlqOriginalJobId(jobId: string | undefined): string | undefined {
+  if (!jobId) return undefined;
+  return jobId.startsWith('dlq-') ? jobId.slice(4) : jobId;
+}
+
+export async function retryDlqJobs(options: DlqRetryOptions = {}) {
+  if (!alertQueue && !dlqQueue) {
+    throw new Error('DLQ queues are unavailable');
+  }
+
+  const limit = normalizeDlqLimit(options.limit, 100);
+  const retriedIds: string[] = [];
+  const failedIds: string[] = [];
+  const requestedIds = options.ids?.map((id) => dlqOriginalJobId(id)).filter(Boolean) as string[];
+
+  if (requestedIds && requestedIds.length > 0) {
+    for (const id of requestedIds.slice(0, limit)) {
+      try {
+        let retried = false;
+
+        if (alertQueue) {
+          const job = await Job.fromId(alertQueue, id);
+          if (job) {
+            await job.retry();
+            retried = true;
+          }
+        }
+
+        if (!retried && dlqQueue) {
+          const dlqJob =
+            (await Job.fromId(dlqQueue, `dlq-${id}`)) ??
+            (await Job.fromId(dlqQueue, id));
+          if (!dlqJob || !alertQueue) {
+            failedIds.push(id);
+            continue;
+          }
+
+          await alertQueue.add('dispatch-alert', dlqJob.data, {
+            jobId: `retry-${id}-${Date.now()}`,
+            attempts: 5,
+            backoff: { type: 'exponential', delay: 2000 },
+          });
+          await dlqJob.remove();
+          retried = true;
+        }
+
+        if (dlqQueue) {
+          const dlqCopy = await Job.fromId(dlqQueue, `dlq-${id}`);
+          if (dlqCopy) await dlqCopy.remove();
+        }
+
+        if (retried) {
+          retriedIds.push(id);
+        } else {
+          failedIds.push(id);
+        }
+      } catch (err: any) {
+        queueLog.warn({ id, err: err?.message }, 'Failed to retry DLQ job');
+        failedIds.push(id);
+      }
+    }
+
+    return {
+      success: failedIds.length === 0,
+      retriedCount: retriedIds.length,
+      failedCount: failedIds.length,
+      retriedIds,
+      failedIds,
+    };
+  }
+
+  const failedJobs = alertQueue ? await alertQueue.getFailed(0, limit - 1) : [];
+  const retriedOriginalIds = new Set<string>();
+
+  for (const job of failedJobs) {
+    try {
+      await job.retry();
+      if (job.id) retriedOriginalIds.add(job.id);
+      retriedIds.push(job.id ?? 'unknown');
+    } catch (err: any) {
+      queueLog.warn({ id: job.id, err: err?.message }, 'Failed to retry alert job');
+      failedIds.push(job.id ?? 'unknown');
+    }
+  }
+
+  if (dlqQueue) {
+    const dlqJobs = await dlqQueue.getJobs(['waiting', 'delayed', 'failed'], 0, limit - 1);
+    for (const job of dlqJobs) {
+      const originalId = dlqOriginalJobId(job.id);
+      try {
+        if (originalId && retriedOriginalIds.has(originalId)) {
+          await job.remove();
+          continue;
+        }
+
+        if (!alertQueue) {
+          failedIds.push(job.id ?? 'unknown');
+          continue;
+        }
+
+        await alertQueue.add('dispatch-alert', job.data, {
+          jobId: `retry-${job.id}-${Date.now()}`,
+          attempts: 5,
+          backoff: { type: 'exponential', delay: 2000 },
+        });
+        await job.remove();
+        retriedIds.push(job.id ?? 'unknown');
+      } catch (err: any) {
+        queueLog.warn({ id: job.id, err: err?.message }, 'Failed to retry DLQ queue job');
+        failedIds.push(job.id ?? 'unknown');
+      }
+    }
+  }
+
+  return {
+    success: failedIds.length === 0,
+    retriedCount: retriedIds.length,
+    failedCount: failedIds.length,
+    retriedIds,
+    failedIds,
+  };
+}
+
+export async function purgeDlqJobs(options: DlqPurgeOptions = {}) {
+  const limit = normalizeDlqLimit(options.limit, 500);
+  const afterMs = parseDlqDate(options.after, 'after');
+  const beforeMs =
+    options.olderThanDays !== undefined
+      ? (() => {
+          if (!Number.isFinite(options.olderThanDays) || (options.olderThanDays ?? 0) <= 0) {
+            throw new Error('olderThanDays must be a positive number');
+          }
+          return Date.now() - (options.olderThanDays as number) * 24 * 60 * 60 * 1000;
+        })()
+      : parseDlqDate(options.before, 'before');
+
+  if (afterMs === undefined && beforeMs === undefined) {
+    throw new Error('Must specify a date range for DLQ purge');
+  }
+  if (afterMs !== undefined && beforeMs !== undefined && afterMs > beforeMs) {
+    throw new Error('after must be earlier than before');
+  }
+
+  const isInRange = (timestamp: number) =>
+    (afterMs === undefined || timestamp >= afterMs) &&
+    (beforeMs === undefined || timestamp <= beforeMs);
+
+  const jobs = [
+    ...(alertQueue ? await alertQueue.getFailed(0, limit - 1) : []),
+    ...(dlqQueue ? await dlqQueue.getJobs(['waiting', 'delayed', 'failed'], 0, limit - 1) : []),
+  ];
+
+  let purgedCount = 0;
+  for (const job of jobs) {
+    if (!Number.isFinite(job.timestamp) || !isInRange(job.timestamp)) continue;
+    await job.remove();
+    purgedCount += 1;
+  }
+
+  return {
+    success: true,
+    purgedCount,
+  };
+}
+
 export async function processAlertDispatch(data: AlertJobData) {
   await workerFairnessManager.acquireWalletSlot(data.walletId);
   try {
@@ -733,11 +1010,25 @@ export async function processAlertDispatch(data: AlertJobData) {
       }
     }
 
+    if (data.settlement && wallet?.workspaceId !== data.settlement.workspaceId) return;
+    if (data.settlement && wallet) {
+      const member = await prisma.workspaceMember.findFirst({
+        where: {
+          userId: wallet.userId, workspaceId: data.settlement.workspaceId, status: 'active',
+          workspace: { status: 'active' },
+          experiences: { some: { experience: data.settlement.type === 'invoice.paid' ? 'freelancer' : 'merchant' } },
+        },
+        select: { id: true },
+      });
+      if (!member) return;
+    }
+
     // Prepare webhook payload
     const webhookPayload = {
-      event: "payment.received",
+      event: data.alertType === "THREAT_INTEL_MATCH" ? "security.threat_intel_match" : "payment.received",
       timestamp: new Date().toISOString(),
       data: {
+        ...(data.settlement ?? {}),
         paymentId: data.paymentId,
         txHash: data.txHash,
         amount: data.amount,
@@ -745,10 +1036,24 @@ export async function processAlertDispatch(data: AlertJobData) {
         assetIssuer: data.assetIssuer,
         fromAddress: data.fromAddress,
         receivedAt: data.receivedAt,
+        ...(data.severity ? { severity: data.severity } : {}),
+        ...(data.amlRisk ? { amlRisk: data.amlRisk } : {}),
+        ...(data.alertType ? { alertType: data.alertType } : {}),
+        ...(data.threatIntel ? { threatIntel: data.threatIntel } : {}),
       },
     };
 
     const userId = wallet?.user?.id ?? null;
+
+    if (userId) {
+      void publishAlertEvent({
+        userId,
+        event: 'alert',
+        severity: String(data.severity ?? 'MEDIUM').toUpperCase(),
+        walletId: data.walletId,
+        payload: webhookPayload,
+      });
+    }
 
     const recordDeadLetter = (channel: string, destination: string | null, err: any) =>
       persistDeadLetter({
@@ -770,7 +1075,9 @@ export async function processAlertDispatch(data: AlertJobData) {
           deliverWithIdempotency(
             {
               paymentId: data.paymentId,
-              channel: "webhook",
+              // Typed alerts get their own delivery key so they are not
+              // suppressed as duplicates of the payment's own alert.
+              channel: data.alertType ? `webhook:${data.alertType.toLowerCase()}` : "webhook",
               destination: webhook.id,
               userId,
             },
@@ -784,6 +1091,8 @@ export async function processAlertDispatch(data: AlertJobData) {
         ),
       );
     }
+
+    if (data.settlement) return;
 
     // Dispatch a Telegram alert if the user linked and enabled a chat.
     if (wallet?.user?.notifyPrefs?.telegramEnabled && wallet.user.notifyPrefs.telegramChatId) {
@@ -973,47 +1282,93 @@ export async function processAlertDispatch(data: AlertJobData) {
   }
 }
 
-export async function enqueuePaymentAlert(data: AlertJobData) {
-  if (queueLaneManager) {
-    try {
-      const lane = resolveLaneForAlert(data);
-      const job = await queueLaneManager.enqueue(lane, "dispatch-alert", data, {
-        jobId: `payment-${data.txHash}`,
-      });
-      queueLog.info(
-        { jobId: job.id, txHash: data.txHash, lane, requestId: data.requestId },
-        '📨 Enqueued payment alert job into priority lane',
-      );
-      return job;
-    } catch (err: any) {
-      queueLog.warn(
-        { txHash: data.txHash, err: err.message },
-        'Failed to enqueue alert into priority lane. Falling back to direct dispatch...',
-      );
-      return processAlertDispatch(data);
-    }
+/** Sends a live or replayed alert job to BullMQ under its original job ID. */
+async function addAlertJobToRedis(job: SpilloverJob<AlertJobData>) {
+  if (job.lane && queueLaneManager) {
+    return queueLaneManager.enqueue(job.lane as QueueLane, job.name, job.data, { jobId: job.jobId });
   }
+  if (!alertQueue) throw new Error('Alert queue is not initialized');
+  return alertQueue.add(job.name as never, job.data as never, {
+    jobId: job.jobId,
+    attempts: 5,
+    backoff: {
+      type: "exponential",
+      delay: 2000,
+    },
+  });
+}
 
-  if (!alertQueue) {
+async function isAlertRedisAvailable(): Promise<boolean> {
+  if (!alertQueue) return false;
+  const queue = alertQueue;
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    return await Promise.race([
+      (async () => {
+        const client = (await queue.client) as unknown as { status: string; ping(): Promise<string> };
+        // Checked first: a ping on a down connection would sit in the offline queue.
+        return client.status === 'ready' && (await client.ping()) === 'PONG';
+      })(),
+      new Promise<boolean>((resolve) => {
+        timer = setTimeout(() => resolve(false), env.ALERT_SPILLOVER_ENQUEUE_TIMEOUT_MS);
+        timer.unref();
+      }),
+    ]);
+  } catch {
+    return false;
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+let alertSpillover: DiskSpilloverQueue<AlertJobData, Awaited<ReturnType<typeof addAlertJobToRedis>>> | null = null;
+
+function getAlertSpillover() {
+  alertSpillover ??= new DiskSpilloverQueue({
+    directory: env.ALERT_SPILLOVER_DIR,
+    enqueueTimeoutMs: env.ALERT_SPILLOVER_ENQUEUE_TIMEOUT_MS,
+    sink: addAlertJobToRedis,
+    isAvailable: isAlertRedisAvailable,
+    onError: (message, err) => {
+      queueLog.error({ err: err instanceof Error ? err.message : String(err) }, message);
+    },
+  });
+  return alertSpillover;
+}
+
+/**
+ * Recovers jobs journaled before a restart. Without this they would only be
+ * picked up the next time an enqueue happened to fail.
+ */
+export async function startAlertSpillover(): Promise<void> {
+  if (!queueLaneManager && !alertQueue) return;
+  await getAlertSpillover().open();
+}
+
+export async function enqueuePaymentAlert(data: AlertJobData) {
+  if (!queueLaneManager && !alertQueue) {
     queueLog.info({ txHash: data.txHash }, 'Queue not connected for payment. Dispatching alert directly in-process...');
     return processAlertDispatch(data);
   }
 
+  const jobId = alertJobId(data);
+  const lane = queueLaneManager ? resolveLaneForAlert(data) : undefined;
+
   try {
-    const job = await alertQueue.add("dispatch-alert", data, {
-      jobId: `payment-${data.txHash}`,
-      attempts: 5,
-      backoff: {
-        type: "exponential",
-        delay: 2000,
-      },
-    });
-    queueLog.info({ jobId: job.id, txHash: data.txHash, requestId: data.requestId }, '📨 Enqueued payment alert job');
-    return job;
+    const outcome = await getAlertSpillover().enqueue({ jobId, name: 'dispatch-alert', data, lane });
+    if (outcome.spilled) {
+      queueLog.warn({ jobId, txHash: data.txHash, lane }, '💾 Redis unavailable; alert job journaled to disk');
+      return { id: jobId, spilled: true as const };
+    }
+    queueLog.info(
+      { jobId: outcome.result.id, txHash: data.txHash, lane, requestId: data.requestId },
+      '📨 Enqueued payment alert job',
+    );
+    return outcome.result;
   } catch (err: any) {
     queueLog.warn(
       { txHash: data.txHash, err: err.message },
-      'Failed to enqueue alert. Falling back to direct dispatch...',
+      'Failed to enqueue or journal alert. Falling back to direct dispatch...',
     );
     return processAlertDispatch(data);
   }
@@ -1029,7 +1384,7 @@ export async function enqueuePaymentAlertStrict(data: AlertJobData) {
   if (queueLaneManager) {
     const lane = resolveLaneForAlert(data);
     const job = await queueLaneManager.enqueue(lane, "dispatch-alert", data, {
-      jobId: `payment-${data.txHash}`,
+      jobId: alertJobId(data),
     });
     if (!job?.id) {
       throw new Error(`BullMQ did not confirm alert job for ${data.txHash}`);
@@ -1042,7 +1397,7 @@ export async function enqueuePaymentAlertStrict(data: AlertJobData) {
   }
 
   const job = await alertQueue.add("dispatch-alert", data, {
-    jobId: `payment-${data.txHash}`,
+    jobId: alertJobId(data),
     attempts: 5,
     backoff: {
       type: "exponential",
