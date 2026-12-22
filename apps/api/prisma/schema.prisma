@@ -8,6 +8,21 @@ datasource db {
 }
 
 model User {
+  id          String                   @id @default(cuid())
+  email       String                   @unique
+  createdAt   DateTime                 @default(now())
+  wallets     Wallet[]
+  webhooks    Webhook[]
+  notifyPrefs NotificationPreference?
+  sorobanSubscriptions SorobanContractSubscription[]
+  multisigSignerWatches MultisigSignerWatcher[]
+  anchorWatches         AnchorTransactionWatch[]
+  dexSwapWatches        DexSwapWatch[]
+  // Phase 7
+  treasurySweepConfigs  TreasurySweepConfig[]
+  posStores             PosStore[]
+  retainerSchedules     RetainerSchedule[]
+  workspaceContainments WorkspaceContainment[]
   id                     String                  @id @default(cuid())
   email                  String                  @unique
   displayName            String?
@@ -121,10 +136,29 @@ model Wallet {
   expectedSettlements ExpectedSettlement[]
   settlementOperations SettlementOperation[]
   alertRules  AlertRule[]
+  balanceSnapshots BalanceSnapshot[]
 
   @@index([userId, createdAt])
   @@index([workspaceId, createdAt])
   @@index([deletedAt])
+}
+
+/// Ledger-referenced balance observation for one wallet, network and asset (#1209).
+/// `asset` is "native" or "CODE:ISSUER". `status` is observed, unavailable or unsupported.
+model BalanceSnapshot {
+  id             String   @id @default(cuid())
+  walletId       String
+  wallet         Wallet   @relation(fields: [walletId], references: [id], onDelete: Cascade)
+  network        String
+  asset          String
+  status         String
+  amount         String?
+  ledgerSequence Int
+  observedAt     DateTime
+  createdAt      DateTime @default(now())
+
+  @@unique([walletId, network, asset, ledgerSequence])
+  @@index([walletId, observedAt])
 }
 
 model IngestionCursor {
@@ -445,6 +479,10 @@ model WebhookLog {
   responseBody   String?
   durationMs     Float?
   error          String?
+  // Event contract the delivered payload was validated against (#1211). Retries and replays reuse
+  // this version. Null on rows written before schema versioning.
+  eventType      String?
+  schemaVersion  Int?
   sentAt         DateTime @default(now())
   createdAt      DateTime @default(now())
 
@@ -824,6 +862,184 @@ model DexSwapEvent {
   @@index([ledgerSeq])
 }
 
+// ── #1156 Treasury Auto-Sweep ─────────────────────────────────────────────
+
+model TreasurySweepConfig {
+  id                 String                  @id @default(cuid())
+  userId             String
+  user               User                    @relation(fields: [userId], references: [id], onDelete: Cascade)
+  hotWalletKey       String
+  coldWalletKey      String
+  asset              String                  @default("XLM")
+  assetIssuer        String?
+  maxExposure        Decimal                 // upper balance ceiling — alert + propose sweep above this
+  minFloat           Decimal                 @default(10) // operational reserve floor
+  subentryCount      Int                     @default(0)
+  feeBufferXlm       Decimal                 @default(0.00001)
+  isActive           Boolean                 @default(true)
+  networkPassphrase  String                  @default("Test SDF Network ; September 2015")
+  createdAt          DateTime                @default(now())
+  updatedAt          DateTime                @updatedAt
+  proposals          TreasurySweepProposal[]
+
+  @@index([userId])
+  @@index([hotWalletKey])
+}
+
+model TreasurySweepProposal {
+  id             String              @id @default(cuid())
+  configId       String
+  config         TreasurySweepConfig @relation(fields: [configId], references: [id], onDelete: Cascade)
+  hotBalance     Decimal
+  sweepAmount    Decimal
+  reservedAmount Decimal
+  unsignedXdr    String
+  status         String              @default("pending") // pending | signed | submitted | expired
+  createdAt      DateTime            @default(now())
+  expiresAt      DateTime
+
+  @@index([configId])
+  @@index([status])
+}
+
+// ── #1154 POS Terminal ────────────────────────────────────────────────────
+
+model PosStore {
+  id        String        @id @default(cuid())
+  userId    String
+  user      User          @relation(fields: [userId], references: [id], onDelete: Cascade)
+  name      String
+  address   String?
+  createdAt DateTime      @default(now())
+  terminals PosTerminal[]
+
+  @@index([userId])
+}
+
+model PosTerminal {
+  id          String     @id @default(cuid())
+  storeId     String
+  store       PosStore   @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  label       String
+  /// Stellar muxed account uint64 ID for payment routing
+  muxedId     BigInt?
+  /// Deterministic memo prefix, e.g. "REG-01-"
+  memoPrefix  String?
+  /// Read-only token scoped to this terminal for cashier dashboard
+  readToken   String     @unique
+  isActive    Boolean    @default(true)
+  createdAt   DateTime   @default(now())
+  shifts      PosShift[]
+
+  @@index([storeId])
+  @@index([muxedId])
+}
+
+model PosShift {
+  id           String            @id @default(cuid())
+  terminalId   String
+  terminal     PosTerminal       @relation(fields: [terminalId], references: [id], onDelete: Cascade)
+  cashierLabel String?
+  openedAt     DateTime          @default(now())
+  closedAt     DateTime?
+  status       String            @default("open") // open | closed
+  zReportJson  Json?
+  payments     PosShiftPayment[]
+
+  @@index([terminalId])
+  @@index([status])
+}
+
+model PosShiftPayment {
+  id          String   @id @default(cuid())
+  shiftId     String
+  shift       PosShift @relation(fields: [shiftId], references: [id], onDelete: Cascade)
+  txHash      String   @unique
+  amount      Decimal
+  asset       String
+  fromAddress String
+  memo        String?
+  receivedAt  DateTime
+  isRefund    Boolean  @default(false)
+  createdAt   DateTime @default(now())
+
+  @@index([shiftId])
+}
+
+// ── #1150 Retainer Schedule ───────────────────────────────────────────────
+
+model RetainerSchedule {
+  id              String          @id @default(cuid())
+  userId          String
+  user            User            @relation(fields: [userId], references: [id], onDelete: Cascade)
+  clientAddress   String
+  clientLabel     String?
+  asset           String          @default("XLM")
+  assetIssuer     String?
+  expectedAmount  Decimal
+  amountTolerance Decimal         @default(0)
+  cadence         String          // weekly | biweekly | monthly | custom
+  customCron      String?
+  gracePeriodDays Int             @default(3)
+  memoMatch       String?
+  isActive        Boolean         @default(true)
+  createdAt       DateTime        @default(now())
+  updatedAt       DateTime        @updatedAt
+  cycles          RetainerCycle[]
+
+  @@index([userId])
+  @@index([clientAddress])
+}
+
+model RetainerCycle {
+  id             String           @id @default(cuid())
+  scheduleId     String
+  schedule       RetainerSchedule @relation(fields: [scheduleId], references: [id], onDelete: Cascade)
+  dueAt          DateTime
+  gracePeriodEnd DateTime
+  status         String           @default("pending") // pending | paid | overdue | partial
+  paidAt         DateTime?
+  paidAmount     Decimal?
+  txHash         String?
+  createdAt      DateTime         @default(now())
+  updatedAt      DateTime         @updatedAt
+
+  @@index([scheduleId])
+  @@index([status])
+  @@index([dueAt])
+}
+
+// ── #1158 SecOps Containment ──────────────────────────────────────────────
+
+model WorkspaceContainment {
+  id            String   @id @default(cuid())
+  userId        String
+  user          User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  incidentId    String
+  justification String
+  actions       String[] // SUSPEND_WEBHOOK_EGRESS | PAUSE_WATCHERS | REVOKE_ALL_SESSIONS | FULL_QUARANTINE
+  activatedBy   String
+  activatedAt   DateTime @default(now())
+  liftedAt      DateTime?
+  liftedBy      String?
+  isActive      Boolean  @default(true)
+
+  @@index([userId])
+  @@index([incidentId])
+  @@index([isActive])
+}
+
+model PlatformAuditLog {
+  id        String   @id @default(cuid())
+  eventType String
+  actorId   String
+  targetId  String?
+  payload   Json
+  createdAt DateTime @default(now())
+
+  @@index([eventType])
+  @@index([actorId])
+  @@index([targetId])
 // Audit record of security events and contract event replay attempts
 model SecurityAuditLog {
   id          String   @id @default(cuid())
@@ -879,6 +1095,8 @@ model NotificationDelivery {
   @@index([channel])
   @@index([userId])
   @@index([createdAt])
+  @@index([createdAt, id])
+  @@index([channel, status, createdAt])
 }
 
 model NotificationDeliveryAttempt {
@@ -1154,6 +1372,11 @@ model Workspace {
   name        String
   type        String                @default("personal") // 'personal' | 'business' | 'project'
   status      String                @default("active")   // 'active' | 'suspended' | 'archived'
+  // Business-workspace merchant branding (#1081): display name, logo,
+  // support email, tax/VAT id, and receipt footer. Shape validated in
+  // branding.schema.ts -- a JSON field so Personal/Project workspaces,
+  // which never populate it, cost no columns.
+  branding    Json?
   createdAt   DateTime              @default(now())
   updatedAt   DateTime              @updatedAt
   members     WorkspaceMember[]
@@ -1378,4 +1601,68 @@ model ThreatIntelMatch {
   @@unique([indicatorId, walletId, txHash])
   @@index([walletId, createdAt])
   @@index([workspaceId, createdAt])
+}
+
+// ── SEP-1 Asset Metadata Drift History (#1210) ─────────────────────────────
+
+model Sep1MetadataSnapshot {
+  id               String   @id @default(cuid())
+  assetCode        String
+  issuer           String
+  issuerDomain     String?
+  sourceUrl        String?
+  // 'OK' | 'NO_HOME_DOMAIN' | 'UNSAFE_HOME_DOMAIN' | 'TOML_UNAVAILABLE' | 'TOML_INVALID' | 'NOT_LISTED' | 'LISTED_FOR_OTHER_ISSUER'
+  retrievalStatus  String
+  // Always marks issuer metadata as unverified external content.
+  trustNotice      String   @default("UNVERIFIED_EXTERNAL_CONTENT")
+  stale            Boolean  @default(false)
+  normalizedFields Json?
+  contentHash      String?
+  errorMessage     String?
+  fetchedAt        DateTime @default(now())
+  createdAt        DateTime @default(now())
+
+  @@index([assetCode, issuer, fetchedAt])
+  @@index([issuer, fetchedAt])
+}
+
+model Sep1MetadataChangeEvent {
+  id                  String   @id @default(cuid())
+  assetCode           String
+  issuer              String
+  issuerDomain        String?
+  sourceUrl           String?
+  // 'INITIAL_SNAPSHOT' | 'DOMAIN_CHANGED' | 'METADATA_CHANGED' | 'ASSET_DELISTED' | 'ISSUER_MISMATCH' | 'FETCH_FAILED' | 'STALE_METADATA'
+  changeType          String
+  material            Boolean  @default(true)
+  previousContentHash String?
+  newContentHash      String?
+  previousFields      Json?
+  newFields           Json?
+  changedFields       String[]
+  // Unique key prevents duplicate change events and duplicate alerts on retries.
+  dedupeKey           String   @unique
+  trustNotice         String   @default("UNVERIFIED_EXTERNAL_CONTENT")
+  observedAt          DateTime @default(now())
+  createdAt           DateTime @default(now())
+
+  @@index([assetCode, issuer, observedAt])
+  @@index([material, observedAt])
+}
+
+model Sep1DriftSubscription {
+  id                     String   @id @default(cuid())
+  workspaceId            String
+  assetCode              String
+  issuer                 String
+  notifyOnMaterialChange Boolean  @default(true)
+  notifyOnFetchFailure   Boolean  @default(false)
+  notifyOnStale          Boolean  @default(true)
+  staleAfterMs           Int      @default(86400000)
+  enabled                Boolean  @default(true)
+  createdAt              DateTime @default(now())
+  updatedAt              DateTime @updatedAt
+
+  @@unique([workspaceId, assetCode, issuer])
+  @@index([workspaceId, enabled])
 }
