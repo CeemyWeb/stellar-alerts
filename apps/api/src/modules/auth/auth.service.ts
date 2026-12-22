@@ -29,6 +29,7 @@ import {
 } from '../../utils/telegram';
 import jwt from 'jsonwebtoken';
 import { redis } from '../../lib/redis';
+import { workspaceWalletService } from '../wallets/workspace-wallet.service';
 
 const DID_CHALLENGE_TTL_SECONDS = 5 * 60;
 // In-memory fallback when Redis is unavailable (degraded mode)
@@ -40,7 +41,7 @@ export interface AuthSessionResponse {
   refreshToken: string;
   familyId: string;
   expiresIn: number;
-  user: { id: string; email: string; did?: string };
+  user: { id: string; email: string; did?: string; workspaceId?: string };
   telegram?: TelegramUser;
 }
 
@@ -123,6 +124,30 @@ export class AuthService {
         create: { email: decoded.email },
       });
 
+      let workspace = await prisma.workspace.findFirst({
+        where: { ownerId: user.id },
+        orderBy: { createdAt: 'asc' },
+        select: { id: true },
+      });
+      if (!workspace) {
+        try {
+          workspace = await prisma.workspace.create({
+            data: { ownerId: user.id, name: 'Personal', slug: `personal-${user.id}` },
+            select: { id: true },
+          });
+        } catch (error) {
+          // Another login request may have created the user's personal workspace
+          // concurrently; read that row instead of failing sign-in.
+          workspace = await prisma.workspace.findFirst({
+            where: { ownerId: user.id },
+            orderBy: { createdAt: 'asc' },
+            select: { id: true },
+          });
+          if (!workspace) throw error;
+        }
+      }
+      await workspaceWalletService.syncUserWallets(workspace.id, user.id);
+
       const session = await this.issueSession(user.id, user.email);
 
       if (process.env.LOG_LEVEL === 'debug') {
@@ -134,7 +159,7 @@ export class AuthService {
         refreshToken: session.refreshToken,
         familyId: session.familyId,
         expiresIn: session.expiresIn,
-        user: { id: user.id, email: user.email },
+        user: { id: user.id, email: user.email, workspaceId: workspace.id },
       };
     } catch (dbError: any) {
       console.error('[AuthService] Database error during magic link verification:', dbError);
@@ -317,11 +342,16 @@ export class AuthService {
       include: {
         wallets: true,
         notifyPrefs: true,
+        workspaces: { select: { id: true }, orderBy: { createdAt: 'asc' } },
       },
     });
 
     if (!user) {
       throw new Error('User not found');
+    }
+
+    for (const workspace of user.workspaces) {
+      await workspaceWalletService.syncUserWallets(workspace.id, userId);
     }
 
     return user;
