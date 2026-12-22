@@ -135,6 +135,7 @@ export function startSupervisor(): WorkerSupervisor {
 
   if (env.SOROBAN_RENT_WORKER_ENABLED === 'true') {
     supervisor.spawn('soroban-rent', 'soroban-rent.worker');
+    supervisor.spawn('soroban-rent-predictor', 'rent-predictor.worker');
   }
 
   if (env.SOROBAN_INDEXER_WORKER_ENABLED === 'true') {
@@ -153,8 +154,16 @@ export function startSupervisor(): WorkerSupervisor {
     supervisor.spawn('soroban-sac', 'soroban-sac.worker');
   }
 
+  if (env.FOOTPRINT_CONTENTION_ENABLED === 'true') {
+    supervisor.spawn('footprint-contention', 'footprint-contention.worker');
+  }
+
   if ((env as any).SOROBAN_RESTORATION_WORKER_ENABLED === 'true') {
     supervisor.spawn('soroban-restoration', 'soroban-restoration.worker');
+  }
+
+  if (env.THREAT_INTEL_WORKER_ENABLED === 'true') {
+    supervisor.spawn('threat-intel-sync', 'threat-intel-sync.worker');
   }
 
   if ((env as any).MULTISIG_INACTIVITY_WORKER_ENABLED === 'true') {

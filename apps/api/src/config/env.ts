@@ -1,14 +1,71 @@
 import { z } from "zod";
 
+/**
+ * Environment keys whose values must never be printed in plain text.
+ * Used by the startup configuration summary.
+ */
+export const SECRET_ENV_KEYS: readonly string[] = [
+  "JWT_SECRET",
+  "DATABASE_URL",
+  "READ_REPLICA_URL",
+  "REDIS_URL",
+  "REDIS_PASSWORD",
+  "REDIS_SENTINEL_PASSWORD",
+  "TELEGRAM_BOT_TOKEN",
+  "OPSGENIE_API_KEY",
+  "PAGERDUTY_ROUTING_KEY",
+  "SLACK_SIGNING_SECRET",
+  "SLACK_BOT_TOKEN",
+  "MASTER_ENCRYPTION_KEY",
+  "MASTER_ENCRYPTION_OLD_KEYS",
+  "SOROBAN_RENT_WORKER_SECRET",
+  "METRICS_AUTH_TOKEN",
+  "ARCHIVE_SECRET_ACCESS_KEY",
+  "ARCHIVE_ACCESS_KEY_ID",
+  "BREAK_GLASS_TOKEN_SECRET",
+  "THREAT_INTEL_FEEDS",
+  "META_WHATSAPP_ACCESS_TOKEN",
+  "META_WHATSAPP_APP_SECRET",
+  "META_WHATSAPP_WEBHOOK_VERIFY_TOKEN",
+  "DATADOG_API_KEY",
+  "GRAFANA_ONCALL_WEBHOOK_URL",
+  "INCIDENT_IO_API_KEY",
+];
+
 const envSchema = z.object({
+  NODE_ENV: z.enum(["development", "test", "production"]).optional().default("development"),
   DATABASE_URL: z.string().url(),
   READ_REPLICA_URL: z.string().url().optional(),
   TELEGRAM_BOT_TOKEN: z.string().min(1),
   JWT_SECRET: z.string().min(1),
+  OPSGENIE_API_KEY: z.string().min(1).optional(),
+  PAGERDUTY_ROUTING_KEY: z.string().min(1).optional(),
   // Signs Slack slash-command requests (see modules/slack). Optional so the
   // API stays bootable without the Slack app configured; the /slack/commands
-  // route fails closed (503) when it is missing.
+  // and /slack/interactions routes fail closed (503) when it is missing.
   SLACK_SIGNING_SECRET: z.string().min(1).optional(),
+  // Required to open the snooze-duration modal (views.open, #940). Without
+  // it, the Snooze button's click is still verified and recorded, but the
+  // modal silently cannot be shown.
+  SLACK_BOT_TOKEN: z.string().min(1).optional(),
+  // Meta WhatsApp Business Cloud API (#1177). All three optional so the API
+  // stays bootable without it configured; the dispatcher and webhook route
+  // fail closed (skip / 503) when any is missing, matching Slack's pattern.
+  META_WHATSAPP_ACCESS_TOKEN: z.string().min(1).optional(),
+  META_WHATSAPP_PHONE_NUMBER_ID: z.string().min(1).optional(),
+  // Signs incoming webhook callbacks (X-Hub-Signature-256).
+  META_WHATSAPP_APP_SECRET: z.string().min(1).optional(),
+  // Echoed back during the GET subscription handshake.
+  META_WHATSAPP_WEBHOOK_VERIFY_TOKEN: z.string().min(1).optional(),
+  // SRE incident-management router (#1178). Each is independently optional:
+  // the router only dispatches to the adapters whose config is present, so a
+  // workspace can wire up just one of Datadog/Grafana OnCall/Incident.io.
+  DATADOG_API_KEY: z.string().min(1).optional(),
+  DATADOG_SITE: z.string().min(1).optional().default("datadoghq.com"),
+  GRAFANA_ONCALL_WEBHOOK_URL: z.string().url().optional(),
+  INCIDENT_IO_API_KEY: z.string().min(1).optional(),
+  // Required by Incident.io's Alert Events API alongside the API key.
+  INCIDENT_IO_ALERT_SOURCE_CONFIG_ID: z.string().min(1).optional(),
   REDIS_URL: z.string().url(),
   REDIS_SENTINELS: z.string().optional(),
   REDIS_SENTINEL_ADDRESSES: z.string().optional(),
@@ -16,6 +73,9 @@ const envSchema = z.object({
   REDIS_SENTINEL_PASSWORD: z.string().optional(),
   REDIS_PASSWORD: z.string().optional(),
   PORT: z.string().optional().default("3001"),
+  APP_URL: z.string().url().optional().default("http://localhost:3000"),
+  ADMIN_USER_IDS: z.string().optional().default(""),
+  ADMIN_EMAILS: z.string().optional().default(""),
   // Comma-separated browser origins allowed to send cookie-authenticated mutations.
   CSRF_ALLOWED_ORIGINS: z.string().optional().default("http://localhost:3000"),
   MASTER_ENCRYPTION_KEY: z
@@ -32,6 +92,9 @@ const envSchema = z.object({
   // Overridable so load-test runs (k6, etc.) can measure real server capacity
   // instead of hitting the rate limiter almost immediately.
   RATE_LIMIT_MAX: z.coerce.number().int().positive().optional().default(100),
+  // Per-dependency deadline for GET /health/deep. Keeps the probe responsive
+  // when Postgres, Redis, or Horizon hangs instead of failing fast.
+  DEEP_HEALTH_TIMEOUT_MS: z.coerce.number().int().positive().optional().default(5000),
   WORKER_MAX_ATTEMPTS: z.coerce
     .number()
     .int()
@@ -69,6 +132,13 @@ const envSchema = z.object({
     .string()
     .optional()
     .default("4096"),
+  // Footprint contention analyzer (#1164): polls Soroban RPC getTransactions,
+  // finds storage keys written by several transactions in one ledger and alerts
+  // subscribers of a contract when more than THRESHOLD of its invocations collide.
+  FOOTPRINT_CONTENTION_ENABLED: z.string().optional().default("true"),
+  FOOTPRINT_CONTENTION_INTERVAL_MS: z.string().optional().default("15000"),
+  FOOTPRINT_CONTENTION_THRESHOLD: z.string().optional().default("0.3"),
+  FOOTPRINT_CONTENTION_WINDOW_LEDGERS: z.string().optional().default("720"),
   // Impermanent loss watcher (#1007).
   IL_WATCHER_INTERVAL_MS: z.string().optional().default("60000"),
   IL_WATCHER_DEFAULT_THRESHOLD_PCT: z.string().optional().default("5"),
@@ -91,37 +161,32 @@ const envSchema = z.object({
   // Opt-in Prometheus scrape port for worker processes. Unset by default, in
   // which case no listener is opened.
   WORKER_METRICS_PORT: z.coerce.number().int().positive().optional(),
+  // Local journal for alert jobs during a Redis outage (lib/queue/disk-spillover.ts).
+  // Must be on a persistent volume in production: an ephemeral disk loses any
+  // jobs still buffered if the pod is replaced before Redis recovers.
+  ALERT_SPILLOVER_DIR: z.string().min(1).optional().default(".data/alert-spillover"),
+  // How long a BullMQ add may wait before the job is journaled instead.
+  ALERT_SPILLOVER_ENQUEUE_TIMEOUT_MS: z.coerce.number().int().positive().optional().default(1500),
+  // Zero-downtime watcher handover (modules/watcher/cursor-coordinator.ts). Off by
+  // default: with it on, a node only ingests while it holds the Redis primary
+  // lease, so it must not be enabled without a reachable Redis.
+  WATCHER_HANDOVER_ENABLED: z.string().optional().default("false"),
+  WATCHER_HANDOVER_LEASE_TTL_MS: z.coerce.number().int().min(1000).optional().default(15000),
   // Provider timeouts & deadlines (#303)
-  EXTERNAL_REQUEST_TIMEOUT_MS: z.coerce
-    .number()
-    .int()
-    .positive()
-    .optional()
-    .default(10000),
-  HORIZON_REQUEST_TIMEOUT_MS: z.coerce
-    .number()
-    .int()
-    .positive()
-    .optional()
-    .default(10000),
-  SOROBAN_RPC_TIMEOUT_MS: z.coerce
-    .number()
-    .int()
-    .positive()
-    .optional()
-    .default(15000),
-  NOTIFICATION_PROVIDER_TIMEOUT_MS: z.coerce
-    .number()
-    .int()
-    .positive()
-    .optional()
-    .default(8000),
-  WEBHOOK_TIMEOUT_MS: z.coerce
-    .number()
-    .int()
-    .positive()
-    .optional()
-    .default(10000),
+  EXTERNAL_REQUEST_TIMEOUT_MS: z.coerce.number().int().positive().optional().default(10000),
+  HORIZON_REQUEST_TIMEOUT_MS: z.coerce.number().int().positive().optional().default(10000),
+  SOROBAN_RPC_TIMEOUT_MS: z.coerce.number().int().positive().optional().default(15000),
+  NOTIFICATION_PROVIDER_TIMEOUT_MS: z.coerce.number().int().positive().optional().default(8000),
+  WEBHOOK_TIMEOUT_MS: z.coerce.number().int().positive().optional().default(10000),
+  // Replay defense for signed webhook / API-webhook requests (#718):
+  // maximum allowed |now - request timestamp| drift, and the Redis TTL for
+  // one-time nonce consumption.
+  WEBHOOK_REPLAY_DRIFT_TOLERANCE_MS: z.coerce.number().int().positive().optional().default(30000),
+  WEBHOOK_REPLAY_NONCE_TTL_SECONDS: z.coerce.number().int().positive().optional().default(300),
+  // Notification batching (#719): coalesce per-target webhook notifications
+  // into one JSON-array POST. The window is clamped to 1-10s at runtime.
+  WEBHOOK_BATCH_WINDOW_MS: z.coerce.number().int().positive().optional().default(5000),
+  WEBHOOK_BATCH_MAX_SIZE: z.coerce.number().int().positive().optional().default(100),
   // Worker concurrency and fairness rate budgets (#309)
   ALERT_WORKER_CONCURRENCY: z.coerce
     .number()
@@ -184,6 +249,28 @@ const envSchema = z.object({
     .positive()
     .optional()
     .default(5000),
+  // Cold-tier ledger archival (Parquet on S3 / GCS / local disk)
+  ARCHIVE_STORAGE_PROVIDER: z.enum(["local", "s3", "gcs"]).optional().default("local"),
+  // Bucket for the s3 / gcs providers.
+  ARCHIVE_BUCKET: z.string().optional().default(""),
+  // Key prefix all archives are written under.
+  ARCHIVE_PREFIX: z.string().optional().default("ledger-archive"),
+  ARCHIVE_REGION: z.string().optional().default("us-east-1"),
+  // Custom endpoint (MinIO, R2, ...). Defaults to storage.googleapis.com for gcs.
+  ARCHIVE_ENDPOINT: z.string().optional().default(""),
+  // Static credentials; for gcs these are HMAC interoperability keys.
+  // Leave empty on s3 to use the default AWS credential chain.
+  ARCHIVE_ACCESS_KEY_ID: z.string().optional().default(""),
+  ARCHIVE_SECRET_ACCESS_KEY: z.string().optional().default(""),
+  // Directory for the local provider; empty = <os tmpdir>/stellar-alerts-archive.
+  ARCHIVE_LOCAL_DIR: z.string().optional().default(""),
+  // Rows older than this many days are moved to the cold tier.
+  ARCHIVE_RETENTION_DAYS: z.coerce.number().int().positive().optional().default(90),
+  // Rows read per batch (one batch can fan out into several year/month files).
+  ARCHIVE_BATCH_SIZE: z.coerce.number().int().positive().optional().default(10000),
+  // Delete hot rows once their archive is uploaded and checksum-verified.
+  ARCHIVE_PRUNE_HOT_ROWS: z.string().optional().default("true"),
+  ARCHIVE_INTERVAL_MS: z.coerce.number().int().positive().optional().default(6 * 60 * 60 * 1000),
   // Asynchronous export jobs (#321)
   EXPORT_WORKER_ENABLED: z.string().optional().default("true"),
   // Directory for generated export files; empty = <os tmpdir>/stellar-alerts-exports.
@@ -298,42 +385,63 @@ const envSchema = z.object({
     .min(0)
     .optional()
     .default(10),
+  // ── Break-glass forensic access (#1160) ─────────────────────────────────
+  // Dedicated HMAC key for break-glass approval signatures and read-only
+  // forensic tokens. Must differ from JWT_SECRET. Unset = break-glass routes
+  // fail closed with 503 BREAK_GLASS_NOT_CONFIGURED.
+  BREAK_GLASS_TOKEN_SECRET: z.string().min(32).optional(),
+  // How long a pending (or approved but not yet activated) grant stays usable.
+  BREAK_GLASS_REQUEST_TTL_MINUTES: z.coerce
+    .number()
+    .int()
+    .min(5)
+    .max(24 * 60)
+    .optional()
+    .default(60),
+  // Default for the per-grant `notifyOwner` flag (email workspace Owners on activation).
+  BREAK_GLASS_NOTIFY_OWNER_DEFAULT: z.enum(["true", "false"]).optional().default("true"),
+  // ── Threat-intelligence feed ingestor (#1159) ───────────────────────────
+  // Spawn workers/threat-intel-sync.worker.ts under the supervisor.
+  THREAT_INTEL_WORKER_ENABLED: z.enum(["true", "false"]).optional().default("false"),
+  // JSON array of feed sources: [{"id","url","format":"json"|"stix",
+  // "headers"?, "defaultSeverity"?, "defaultConfidence"?, "defaultCategory"?}].
+  // Treated as a secret because headers may carry feed API keys.
+  THREAT_INTEL_FEEDS: z.string().optional().default(""),
+  // Repeat interval of the BullMQ sync job.
+  THREAT_INTEL_SYNC_INTERVAL_MS: z.coerce
+    .number()
+    .int()
+    .min(60_000)
+    .optional()
+    .default(60 * 60 * 1000),
+  THREAT_INTEL_FETCH_TIMEOUT_MS: z.coerce.number().int().positive().optional().default(15_000),
+  // Feeds larger than this are rejected instead of parsed.
+  THREAT_INTEL_MAX_FEED_BYTES: z.coerce
+    .number()
+    .int()
+    .positive()
+    .optional()
+    .default(20 * 1024 * 1024),
+  // Look-back window of the retroactive exposure scan for new indicators.
+  THREAT_INTEL_RETRO_SCAN_DAYS: z.coerce.number().int().min(1).max(365).optional().default(30),
+  // New indicators at or above this severity trigger a retroactive scan.
+  THREAT_INTEL_RETRO_SCAN_MIN_SEVERITY: z
+    .enum(["low", "medium", "high", "critical"])
+    .optional()
+    .default("high"),
 });
 export type Env = z.infer<typeof envSchema>;
 
-const defaultEnvFallback: Env = {
+const defaultEnvFallback: Env = envSchema.parse({
+  NODE_ENV: "development",
   DATABASE_URL: "postgresql://postgres:postgres@localhost:5432/stellar_alerts",
-  READ_REPLICA_URL: undefined,
   TELEGRAM_BOT_TOKEN: "dummy-telegram-bot-token",
   JWT_SECRET: "dummy-jwt-secret-key-12345",
   REDIS_URL: "redis://localhost:6379",
-  REDIS_SENTINELS: undefined,
-  REDIS_SENTINEL_ADDRESSES: undefined,
-  REDIS_SENTINEL_MASTER_NAME: "mymaster",
-  REDIS_SENTINEL_PASSWORD: undefined,
-  REDIS_PASSWORD: undefined,
   PORT: "3001",
+  APP_URL: "http://localhost:3000",
   MASTER_ENCRYPTION_KEY: "0123456789abcdef0123456789abcdef",
-  MASTER_ENCRYPTION_KEY_VERSION: "1",
-  MASTER_ENCRYPTION_OLD_KEYS: "{}",
-  RATE_LIMIT_MAX: 100,
-  SOROBAN_RENT_WORKER_ENABLED: "true",
-  SOROBAN_RENT_WORKER_INTERVAL_MS: "60000",
-  SOROBAN_RENT_WORKER_SECRET: undefined,
-  SOROBAN_RENT_RENEWAL_THRESHOLD: "5000",
-  SOROBAN_RENT_TARGET_TTL: "10000",
-  SOROBAN_RENT_MAX_CONCURRENCY: "5",
-  SOROBAN_INDEXER_WORKER_ENABLED: "true",
-  SOROBAN_INDEXER_INTERVAL_MS: "15000",
-  SOROBAN_INDEXER_BACKFILL_WINDOW: "200",
-  SOROBAN_INDEXER_PAGE_SIZE: "200",
-  SOROBAN_INDEXER_BENCHMARK_INTERVAL_MS: "3600000",
-  SOROBAN_INDEXER_BENCHMARK_DATA_ROWS: "10000",
-  SOROBAN_STAKING_REWARD_WORKER_ENABLED: "true",
-  SOROBAN_SAC_WORKER_ENABLED: "true",
-  OTEL_EXPORTER_OTLP_ENDPOINT: "http://localhost:4318/v1/traces",
-  OTEL_SERVICE_NAME: "stellar-alerts-api",
-};
+});
 
 const parseEnv = (): Env => {
   const envInput = {
@@ -396,27 +504,20 @@ const parseEnv = (): Env => {
     SOROBAN_INDEXER_BACKFILL_WINDOW:
       process.env.SOROBAN_INDEXER_BACKFILL_WINDOW || "200",
     SOROBAN_INDEXER_PAGE_SIZE: process.env.SOROBAN_INDEXER_PAGE_SIZE || "200",
-    SOROBAN_INDEXER_BENCHMARK_INTERVAL_MS:
-      process.env.SOROBAN_INDEXER_BENCHMARK_INTERVAL_MS || "3600000",
-    SOROBAN_INDEXER_BENCHMARK_DATA_ROWS:
-      process.env.SOROBAN_INDEXER_BENCHMARK_DATA_ROWS || "10000",
-    SOROBAN_STAKING_REWARD_WORKER_ENABLED:
-      process.env.SOROBAN_STAKING_REWARD_WORKER_ENABLED || "true",
-    SOROBAN_SAC_WORKER_ENABLED:
-      process.env.SOROBAN_SAC_WORKER_ENABLED || "true",
-    SOROBAN_RESTORATION_WORKER_ENABLED:
-      process.env.SOROBAN_RESTORATION_WORKER_ENABLED || "true",
-    SOROBAN_RESTORATION_WORKER_INTERVAL_MS:
-      process.env.SOROBAN_RESTORATION_WORKER_INTERVAL_MS || "60000",
-    SOROBAN_RESTORATION_WARNING_LEDGERS:
-      process.env.SOROBAN_RESTORATION_WARNING_LEDGERS || "17280",
-    SOROBAN_RESTORATION_CRITICAL_LEDGERS:
-      process.env.SOROBAN_RESTORATION_CRITICAL_LEDGERS || "1000",
-    SOROBAN_RESTORATION_MIN_RESTORE_LEDGERS:
-      process.env.SOROBAN_RESTORATION_MIN_RESTORE_LEDGERS || "4096",
-    OTEL_EXPORTER_OTLP_ENDPOINT:
-      process.env.OTEL_EXPORTER_OTLP_ENDPOINT ||
-      "http://localhost:4318/v1/traces",
+    SOROBAN_INDEXER_BENCHMARK_INTERVAL_MS: process.env.SOROBAN_INDEXER_BENCHMARK_INTERVAL_MS || "3600000",
+    SOROBAN_INDEXER_BENCHMARK_DATA_ROWS: process.env.SOROBAN_INDEXER_BENCHMARK_DATA_ROWS || "10000",
+    SOROBAN_STAKING_REWARD_WORKER_ENABLED: process.env.SOROBAN_STAKING_REWARD_WORKER_ENABLED || "true",
+    SOROBAN_SAC_WORKER_ENABLED: process.env.SOROBAN_SAC_WORKER_ENABLED || "true",
+    WEBHOOK_REPLAY_DRIFT_TOLERANCE_MS: process.env.WEBHOOK_REPLAY_DRIFT_TOLERANCE_MS || "30000",
+    WEBHOOK_REPLAY_NONCE_TTL_SECONDS: process.env.WEBHOOK_REPLAY_NONCE_TTL_SECONDS || "300",
+    WEBHOOK_BATCH_WINDOW_MS: process.env.WEBHOOK_BATCH_WINDOW_MS || "5000",
+    WEBHOOK_BATCH_MAX_SIZE: process.env.WEBHOOK_BATCH_MAX_SIZE || "100",
+    SOROBAN_RESTORATION_WORKER_ENABLED: process.env.SOROBAN_RESTORATION_WORKER_ENABLED || "true",
+    SOROBAN_RESTORATION_WORKER_INTERVAL_MS: process.env.SOROBAN_RESTORATION_WORKER_INTERVAL_MS || "60000",
+    SOROBAN_RESTORATION_WARNING_LEDGERS: process.env.SOROBAN_RESTORATION_WARNING_LEDGERS || "17280",
+    SOROBAN_RESTORATION_CRITICAL_LEDGERS: process.env.SOROBAN_RESTORATION_CRITICAL_LEDGERS || "1000",
+    SOROBAN_RESTORATION_MIN_RESTORE_LEDGERS: process.env.SOROBAN_RESTORATION_MIN_RESTORE_LEDGERS || "4096",
+    OTEL_EXPORTER_OTLP_ENDPOINT: process.env.OTEL_EXPORTER_OTLP_ENDPOINT || "http://localhost:4318/v1/traces",
     OTEL_SERVICE_NAME: process.env.OTEL_SERVICE_NAME || "stellar-alerts-api",
   };
 

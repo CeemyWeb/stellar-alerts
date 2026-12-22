@@ -52,9 +52,14 @@ export const AnyNull = runtime.AnyNull
 
 export const ModelName = {
   User: 'User',
+  WebAuthnCredential: 'WebAuthnCredential',
+  ApiKey: 'ApiKey',
   Wallet: 'Wallet',
   IngestionCursor: 'IngestionCursor',
   Payment: 'Payment',
+  PaymentArchive: 'PaymentArchive',
+  ArchiveManifest: 'ArchiveManifest',
+  ArchiveCursor: 'ArchiveCursor',
   OutboxEvent: 'OutboxEvent',
   NotificationPreference: 'NotificationPreference',
   DeliveryLog: 'DeliveryLog',
@@ -78,6 +83,7 @@ export const ModelName = {
   MultisigSignerWatcher: 'MultisigSignerWatcher',
   PendingMultisigTransaction: 'PendingMultisigTransaction',
   AnchorTransactionWatch: 'AnchorTransactionWatch',
+  AnchorTransactionEvent: 'AnchorTransactionEvent',
   DexSwapWatch: 'DexSwapWatch',
   SorobanTopicIndex: 'SorobanTopicIndex',
   SorobanTopicIndexCursor: 'SorobanTopicIndexCursor',
@@ -85,12 +91,27 @@ export const ModelName = {
   SecurityAuditLog: 'SecurityAuditLog',
   NotificationDelivery: 'NotificationDelivery',
   NotificationDeliveryAttempt: 'NotificationDeliveryAttempt',
+  DeduplicationLog: 'DeduplicationLog',
   DeadLetter: 'DeadLetter',
   WebhookSandboxReplay: 'WebhookSandboxReplay',
   DeadLetterAudit: 'DeadLetterAudit',
   MfaRecoveryCode: 'MfaRecoveryCode',
   RefreshSession: 'RefreshSession',
-  RefreshTokenHistory: 'RefreshTokenHistory'
+  RefreshTokenHistory: 'RefreshTokenHistory',
+  ContractWasmAudit: 'ContractWasmAudit',
+  ContractAbiRegistry: 'ContractAbiRegistry',
+  TimeSeriesRollup: 'TimeSeriesRollup',
+  SorobanRentObservation: 'SorobanRentObservation',
+  Workspace: 'Workspace',
+  WorkspaceMember: 'WorkspaceMember',
+  MemberExperience: 'MemberExperience',
+  WorkspaceInvitation: 'WorkspaceInvitation',
+  WorkspaceAuditLog: 'WorkspaceAuditLog',
+  PlatformAuditLog: 'PlatformAuditLog',
+  BreakGlassGrant: 'BreakGlassGrant',
+  ThreatIndicator: 'ThreatIndicator',
+  ThreatIndicatorSource: 'ThreatIndicatorSource',
+  ThreatIntelMatch: 'ThreatIntelMatch'
 } as const
 
 export type ModelName = (typeof ModelName)[keyof typeof ModelName]
@@ -112,6 +133,10 @@ export type TransactionIsolationLevel = (typeof TransactionIsolationLevel)[keyof
 export const UserScalarFieldEnum = {
   id: 'id',
   email: 'email',
+  displayName: 'displayName',
+  platformRole: 'platformRole',
+  defaultWorkspaceId: 'defaultWorkspaceId',
+  onboardingCompletedAt: 'onboardingCompletedAt',
   mfaSecret: 'mfaSecret',
   mfaEnabled: 'mfaEnabled',
   createdAt: 'createdAt'
@@ -120,13 +145,51 @@ export const UserScalarFieldEnum = {
 export type UserScalarFieldEnum = (typeof UserScalarFieldEnum)[keyof typeof UserScalarFieldEnum]
 
 
+export const WebAuthnCredentialScalarFieldEnum = {
+  id: 'id',
+  userId: 'userId',
+  credentialId: 'credentialId',
+  nickname: 'nickname',
+  publicKeyCose: 'publicKeyCose',
+  algorithm: 'algorithm',
+  signCount: 'signCount',
+  transports: 'transports',
+  aaguid: 'aaguid',
+  backedUp: 'backedUp',
+  lastUsedAt: 'lastUsedAt',
+  createdAt: 'createdAt'
+} as const
+
+export type WebAuthnCredentialScalarFieldEnum = (typeof WebAuthnCredentialScalarFieldEnum)[keyof typeof WebAuthnCredentialScalarFieldEnum]
+
+
+export const ApiKeyScalarFieldEnum = {
+  id: 'id',
+  userId: 'userId',
+  workspaceId: 'workspaceId',
+  name: 'name',
+  keyHash: 'keyHash',
+  keyPrefix: 'keyPrefix',
+  scopes: 'scopes',
+  isActive: 'isActive',
+  lastUsedAt: 'lastUsedAt',
+  expiresAt: 'expiresAt',
+  createdAt: 'createdAt',
+  updatedAt: 'updatedAt'
+} as const
+
+export type ApiKeyScalarFieldEnum = (typeof ApiKeyScalarFieldEnum)[keyof typeof ApiKeyScalarFieldEnum]
+
+
 export const WalletScalarFieldEnum = {
   id: 'id',
   userId: 'userId',
+  workspaceId: 'workspaceId',
   publicKey: 'publicKey',
   label: 'label',
   tags: 'tags',
   metadata: 'metadata',
+  deletedAt: 'deletedAt',
   createdAt: 'createdAt'
 } as const
 
@@ -164,6 +227,53 @@ export const PaymentScalarFieldEnum = {
 } as const
 
 export type PaymentScalarFieldEnum = (typeof PaymentScalarFieldEnum)[keyof typeof PaymentScalarFieldEnum]
+
+
+export const PaymentArchiveScalarFieldEnum = {
+  id: 'id',
+  walletId: 'walletId',
+  txHash: 'txHash',
+  fromAddress: 'fromAddress',
+  amount: 'amount',
+  asset: 'asset',
+  assetIssuer: 'assetIssuer',
+  memo: 'memo',
+  receivedAt: 'receivedAt',
+  createdAt: 'createdAt',
+  archivedAt: 'archivedAt'
+} as const
+
+export type PaymentArchiveScalarFieldEnum = (typeof PaymentArchiveScalarFieldEnum)[keyof typeof PaymentArchiveScalarFieldEnum]
+
+
+export const ArchiveManifestScalarFieldEnum = {
+  id: 'id',
+  dataset: 'dataset',
+  year: 'year',
+  month: 'month',
+  objectKey: 'objectKey',
+  provider: 'provider',
+  location: 'location',
+  sha256: 'sha256',
+  sizeBytes: 'sizeBytes',
+  rowCount: 'rowCount',
+  minRecordAt: 'minRecordAt',
+  maxRecordAt: 'maxRecordAt',
+  verifiedAt: 'verifiedAt',
+  createdAt: 'createdAt'
+} as const
+
+export type ArchiveManifestScalarFieldEnum = (typeof ArchiveManifestScalarFieldEnum)[keyof typeof ArchiveManifestScalarFieldEnum]
+
+
+export const ArchiveCursorScalarFieldEnum = {
+  scope: 'scope',
+  lastCreatedAt: 'lastCreatedAt',
+  lastId: 'lastId',
+  updatedAt: 'updatedAt'
+} as const
+
+export type ArchiveCursorScalarFieldEnum = (typeof ArchiveCursorScalarFieldEnum)[keyof typeof ArchiveCursorScalarFieldEnum]
 
 
 export const OutboxEventScalarFieldEnum = {
@@ -204,7 +314,8 @@ export const NotificationPreferenceScalarFieldEnum = {
   minAmount: 'minAmount',
   enabledChannels: 'enabledChannels',
   language: 'language',
-  filterRules: 'filterRules'
+  filterRules: 'filterRules',
+  emailTemplate: 'emailTemplate'
 } as const
 
 export type NotificationPreferenceScalarFieldEnum = (typeof NotificationPreferenceScalarFieldEnum)[keyof typeof NotificationPreferenceScalarFieldEnum]
@@ -217,6 +328,7 @@ export const DeliveryLogScalarFieldEnum = {
   status: 'status',
   error: 'error',
   attempt: 'attempt',
+  durationMs: 'durationMs',
   createdAt: 'createdAt'
 } as const
 
@@ -315,7 +427,16 @@ export const WebhookScalarFieldEnum = {
   secretIv: 'secretIv',
   secretAuthTag: 'secretAuthTag',
   keyVersion: 'keyVersion',
+  previousSecretCiphertext: 'previousSecretCiphertext',
+  previousSecretIv: 'previousSecretIv',
+  previousSecretAuthTag: 'previousSecretAuthTag',
+  previousKeyVersion: 'previousKeyVersion',
+  previousSecretExpiresAt: 'previousSecretExpiresAt',
   payloadTemplate: 'payloadTemplate',
+  mtlscClientCertCiphertext: 'mtlscClientCertCiphertext',
+  mtlscClientKeyCiphertext: 'mtlscClientKeyCiphertext',
+  mtlscCaBundleCiphertext: 'mtlscCaBundleCiphertext',
+  mtlscKeyVersion: 'mtlscKeyVersion',
   isActive: 'isActive',
   createdAt: 'createdAt'
 } as const
@@ -326,8 +447,11 @@ export type WebhookScalarFieldEnum = (typeof WebhookScalarFieldEnum)[keyof typeo
 export const WebhookLogScalarFieldEnum = {
   id: 'id',
   webhookId: 'webhookId',
+  requestUrl: 'requestUrl',
+  requestPayload: 'requestPayload',
   statusCode: 'statusCode',
   responseBody: 'responseBody',
+  durationMs: 'durationMs',
   error: 'error',
   sentAt: 'sentAt',
   createdAt: 'createdAt'
@@ -508,11 +632,34 @@ export const AnchorTransactionWatchScalarFieldEnum = {
   anchorTxId: 'anchorTxId',
   protocol: 'protocol',
   lastKnownStatus: 'lastKnownStatus',
+  unifiedState: 'unifiedState',
+  statusChangedAt: 'statusChangedAt',
+  kind: 'kind',
+  anchorAccount: 'anchorAccount',
+  memo: 'memo',
+  memoType: 'memoType',
+  stellarTxHash: 'stellarTxHash',
   createdAt: 'createdAt',
   updatedAt: 'updatedAt'
 } as const
 
 export type AnchorTransactionWatchScalarFieldEnum = (typeof AnchorTransactionWatchScalarFieldEnum)[keyof typeof AnchorTransactionWatchScalarFieldEnum]
+
+
+export const AnchorTransactionEventScalarFieldEnum = {
+  id: 'id',
+  watchId: 'watchId',
+  type: 'type',
+  fromStatus: 'fromStatus',
+  toStatus: 'toStatus',
+  unifiedState: 'unifiedState',
+  stellarTxHash: 'stellarTxHash',
+  anomaly: 'anomaly',
+  detail: 'detail',
+  createdAt: 'createdAt'
+} as const
+
+export type AnchorTransactionEventScalarFieldEnum = (typeof AnchorTransactionEventScalarFieldEnum)[keyof typeof AnchorTransactionEventScalarFieldEnum]
 
 
 export const DexSwapWatchScalarFieldEnum = {
@@ -626,6 +773,17 @@ export const NotificationDeliveryAttemptScalarFieldEnum = {
 export type NotificationDeliveryAttemptScalarFieldEnum = (typeof NotificationDeliveryAttemptScalarFieldEnum)[keyof typeof NotificationDeliveryAttemptScalarFieldEnum]
 
 
+export const DeduplicationLogScalarFieldEnum = {
+  txHash: 'txHash',
+  operationIndex: 'operationIndex',
+  eventHash: 'eventHash',
+  detectedAt: 'detectedAt',
+  createdAt: 'createdAt'
+} as const
+
+export type DeduplicationLogScalarFieldEnum = (typeof DeduplicationLogScalarFieldEnum)[keyof typeof DeduplicationLogScalarFieldEnum]
+
+
 export const DeadLetterScalarFieldEnum = {
   id: 'id',
   deliveryKey: 'deliveryKey',
@@ -724,6 +882,230 @@ export const RefreshTokenHistoryScalarFieldEnum = {
 } as const
 
 export type RefreshTokenHistoryScalarFieldEnum = (typeof RefreshTokenHistoryScalarFieldEnum)[keyof typeof RefreshTokenHistoryScalarFieldEnum]
+
+
+export const ContractWasmAuditScalarFieldEnum = {
+  id: 'id',
+  contractId: 'contractId',
+  wasmHash: 'wasmHash',
+  byteSize: 'byteSize',
+  exportedFunctions: 'exportedFunctions',
+  isVerified: 'isVerified',
+  auditRegistry: 'auditRegistry',
+  sourceRepo: 'sourceRepo',
+  auditReportUrl: 'auditReportUrl',
+  verifiedAt: 'verifiedAt',
+  lastCheckedAt: 'lastCheckedAt',
+  createdAt: 'createdAt',
+  updatedAt: 'updatedAt'
+} as const
+
+export type ContractWasmAuditScalarFieldEnum = (typeof ContractWasmAuditScalarFieldEnum)[keyof typeof ContractWasmAuditScalarFieldEnum]
+
+
+export const ContractAbiRegistryScalarFieldEnum = {
+  contractId: 'contractId',
+  wasmHash: 'wasmHash',
+  abi: 'abi',
+  extractedAt: 'extractedAt',
+  updatedAt: 'updatedAt'
+} as const
+
+export type ContractAbiRegistryScalarFieldEnum = (typeof ContractAbiRegistryScalarFieldEnum)[keyof typeof ContractAbiRegistryScalarFieldEnum]
+
+
+export const TimeSeriesRollupScalarFieldEnum = {
+  id: 'id',
+  asset: 'asset',
+  interval: 'interval',
+  bucketStart: 'bucketStart',
+  count: 'count',
+  volume: 'volume',
+  minAmount: 'minAmount',
+  maxAmount: 'maxAmount',
+  uniqueSenders: 'uniqueSenders',
+  updatedAt: 'updatedAt'
+} as const
+
+export type TimeSeriesRollupScalarFieldEnum = (typeof TimeSeriesRollupScalarFieldEnum)[keyof typeof TimeSeriesRollupScalarFieldEnum]
+
+
+export const SorobanRentObservationScalarFieldEnum = {
+  id: 'id',
+  contractId: 'contractId',
+  ledgerKey: 'ledgerKey',
+  durability: 'durability',
+  byteSize: 'byteSize',
+  liveUntilLedgerSeq: 'liveUntilLedgerSeq',
+  ledgerSeq: 'ledgerSeq',
+  previousByteSize: 'previousByteSize',
+  previousLedgerSeq: 'previousLedgerSeq',
+  warningTier: 'warningTier',
+  updatedAt: 'updatedAt'
+} as const
+
+export type SorobanRentObservationScalarFieldEnum = (typeof SorobanRentObservationScalarFieldEnum)[keyof typeof SorobanRentObservationScalarFieldEnum]
+
+
+export const WorkspaceScalarFieldEnum = {
+  id: 'id',
+  name: 'name',
+  type: 'type',
+  status: 'status',
+  createdAt: 'createdAt',
+  updatedAt: 'updatedAt'
+} as const
+
+export type WorkspaceScalarFieldEnum = (typeof WorkspaceScalarFieldEnum)[keyof typeof WorkspaceScalarFieldEnum]
+
+
+export const WorkspaceMemberScalarFieldEnum = {
+  id: 'id',
+  userId: 'userId',
+  workspaceId: 'workspaceId',
+  membershipRole: 'membershipRole',
+  status: 'status',
+  createdAt: 'createdAt',
+  updatedAt: 'updatedAt'
+} as const
+
+export type WorkspaceMemberScalarFieldEnum = (typeof WorkspaceMemberScalarFieldEnum)[keyof typeof WorkspaceMemberScalarFieldEnum]
+
+
+export const MemberExperienceScalarFieldEnum = {
+  id: 'id',
+  memberId: 'memberId',
+  experience: 'experience',
+  grantedByUserId: 'grantedByUserId',
+  createdAt: 'createdAt'
+} as const
+
+export type MemberExperienceScalarFieldEnum = (typeof MemberExperienceScalarFieldEnum)[keyof typeof MemberExperienceScalarFieldEnum]
+
+
+export const WorkspaceInvitationScalarFieldEnum = {
+  id: 'id',
+  workspaceId: 'workspaceId',
+  invitedEmail: 'invitedEmail',
+  membershipRole: 'membershipRole',
+  experiences: 'experiences',
+  tokenHash: 'tokenHash',
+  status: 'status',
+  invitedByUserId: 'invitedByUserId',
+  expiresAt: 'expiresAt',
+  createdAt: 'createdAt'
+} as const
+
+export type WorkspaceInvitationScalarFieldEnum = (typeof WorkspaceInvitationScalarFieldEnum)[keyof typeof WorkspaceInvitationScalarFieldEnum]
+
+
+export const WorkspaceAuditLogScalarFieldEnum = {
+  id: 'id',
+  workspaceId: 'workspaceId',
+  actorUserId: 'actorUserId',
+  action: 'action',
+  targetType: 'targetType',
+  targetId: 'targetId',
+  metadata: 'metadata',
+  createdAt: 'createdAt'
+} as const
+
+export type WorkspaceAuditLogScalarFieldEnum = (typeof WorkspaceAuditLogScalarFieldEnum)[keyof typeof WorkspaceAuditLogScalarFieldEnum]
+
+
+export const PlatformAuditLogScalarFieldEnum = {
+  id: 'id',
+  actorUserId: 'actorUserId',
+  action: 'action',
+  targetType: 'targetType',
+  targetId: 'targetId',
+  metadata: 'metadata',
+  createdAt: 'createdAt'
+} as const
+
+export type PlatformAuditLogScalarFieldEnum = (typeof PlatformAuditLogScalarFieldEnum)[keyof typeof PlatformAuditLogScalarFieldEnum]
+
+
+export const BreakGlassGrantScalarFieldEnum = {
+  id: 'id',
+  requesterId: 'requesterId',
+  approverId: 'approverId',
+  workspaceId: 'workspaceId',
+  ticketReference: 'ticketReference',
+  justification: 'justification',
+  ttlMinutes: 'ttlMinutes',
+  status: 'status',
+  notifyOwner: 'notifyOwner',
+  approvalSignature: 'approvalSignature',
+  tokenId: 'tokenId',
+  tokenHash: 'tokenHash',
+  requestExpiresAt: 'requestExpiresAt',
+  approvedAt: 'approvedAt',
+  activatedAt: 'activatedAt',
+  expiresAt: 'expiresAt',
+  deniedAt: 'deniedAt',
+  denialReason: 'denialReason',
+  revokedAt: 'revokedAt',
+  revokedById: 'revokedById',
+  revocationReason: 'revocationReason',
+  queryCount: 'queryCount',
+  lastQueryAt: 'lastQueryAt',
+  createdAt: 'createdAt',
+  updatedAt: 'updatedAt'
+} as const
+
+export type BreakGlassGrantScalarFieldEnum = (typeof BreakGlassGrantScalarFieldEnum)[keyof typeof BreakGlassGrantScalarFieldEnum]
+
+
+export const ThreatIndicatorScalarFieldEnum = {
+  id: 'id',
+  type: 'type',
+  value: 'value',
+  severity: 'severity',
+  confidence: 'confidence',
+  category: 'category',
+  label: 'label',
+  active: 'active',
+  firstSeenAt: 'firstSeenAt',
+  lastSeenAt: 'lastSeenAt',
+  createdAt: 'createdAt',
+  updatedAt: 'updatedAt'
+} as const
+
+export type ThreatIndicatorScalarFieldEnum = (typeof ThreatIndicatorScalarFieldEnum)[keyof typeof ThreatIndicatorScalarFieldEnum]
+
+
+export const ThreatIndicatorSourceScalarFieldEnum = {
+  id: 'id',
+  indicatorId: 'indicatorId',
+  sourceId: 'sourceId',
+  externalId: 'externalId',
+  severity: 'severity',
+  confidence: 'confidence',
+  category: 'category',
+  label: 'label',
+  firstSeenAt: 'firstSeenAt',
+  lastSeenAt: 'lastSeenAt'
+} as const
+
+export type ThreatIndicatorSourceScalarFieldEnum = (typeof ThreatIndicatorSourceScalarFieldEnum)[keyof typeof ThreatIndicatorSourceScalarFieldEnum]
+
+
+export const ThreatIntelMatchScalarFieldEnum = {
+  id: 'id',
+  indicatorId: 'indicatorId',
+  walletId: 'walletId',
+  workspaceId: 'workspaceId',
+  paymentId: 'paymentId',
+  txHash: 'txHash',
+  matchedAddress: 'matchedAddress',
+  matchedRole: 'matchedRole',
+  origin: 'origin',
+  severity: 'severity',
+  createdAt: 'createdAt'
+} as const
+
+export type ThreatIntelMatchScalarFieldEnum = (typeof ThreatIntelMatchScalarFieldEnum)[keyof typeof ThreatIntelMatchScalarFieldEnum]
 
 
 export const SortOrder = {

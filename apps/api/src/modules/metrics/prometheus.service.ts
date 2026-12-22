@@ -14,6 +14,7 @@ export type DeliveryOutcome = 'delivered' | 'failed' | 'skipped';
 /** Histogram bucket boundaries (milliseconds for latency, seconds for lag). */
 const LATENCY_BUCKETS_MS = [1, 5, 10, 25, 50, 100, 250, 500, 1000, 2500, 5000, 10000];
 const LAG_BUCKETS_SECONDS = [1, 5, 10, 30, 60, 300, 600, 1800, 3600];
+const ORACLE_STALENESS_BUCKETS_SECONDS = [10, 30, 60, 120, 300, 600, 900, 1800, 3600];
 
 /**
  * Lightweight histogram tracking for Prometheus metrics.
@@ -104,7 +105,7 @@ class Counter {
       `# TYPE ${this.name} counter`,
     ];
     for (const [labels, value] of this.values) {
-      lines.push(`${this.name}{${labels}} ${value}`);
+      lines.push(labels ? `${this.name}{${labels}} ${value}` : `${this.name} ${value}`);
     }
     return lines;
   }
@@ -135,7 +136,7 @@ class Gauge {
       `# TYPE ${this.name} gauge`,
     ];
     for (const [labels, value] of this.values) {
-      lines.push(`${this.name}{${labels}} ${value}`);
+      lines.push(labels ? `${this.name}{${labels}} ${value}` : `${this.name} ${value}`);
     }
     return lines;
   }
@@ -188,10 +189,56 @@ export class PrometheusMetricsService {
     'Number of active worker instances/pods',
   );
 
+  // Per-worker concurrency gauge (driven by the adaptive worker scaler)
+  private workerConcurrencyGauge = new Gauge(
+    'stellar_alerts_worker_concurrency',
+    'Current worker concurrency (jobs processed in parallel) by worker pool',
+  );
+
   // SLO success rate gauge (delivery success % per provider, last 1h window)
   private deliverySloGauge = new Gauge(
     'stellar_alerts_delivery_slo_success_rate',
     'Delivery success rate (%) for SLO tracking, grouped by provider (1h window)',
+  );
+
+  // Oracle latency / staleness histogram (seconds)
+  private oracleStalenessHistogram = new Histogram(
+    'stellar_alerts_oracle_staleness_seconds',
+    'Staleness of on-chain decentralized oracle feeds in seconds',
+    ORACLE_STALENESS_BUCKETS_SECONDS,
+  );
+
+  // Oracle price divergence gauge (%)
+  private oracleDivergenceGauge = new Gauge(
+    'stellar_alerts_oracle_price_divergence_percent',
+    'Price divergence percentage between on-chain oracle and CEX benchmark',
+  );
+
+  // Oracle checks counter
+  private oracleChecksCounter = new Counter(
+    'stellar_alerts_oracle_checks_total',
+    'Total number of on-chain oracle health checks by oracle provider, asset, and status',
+  );
+
+  // ── Disaster Recovery health gauges (#1182) ───────────────────────────────
+  private drRpoLagGauge = new Gauge(
+    'stellar_alerts_dr_rpo_lag_seconds',
+    'Disaster recovery replication RPO lag in seconds, grouped by region',
+  );
+
+  private drLedgerLagGauge = new Gauge(
+    'stellar_alerts_dr_ledger_lag_ledgers',
+    'Disaster recovery replication lag in ledgers (primary vs standby)',
+  );
+
+  private drFencingEpochGauge = new Gauge(
+    'stellar_alerts_dr_fencing_epoch',
+    'Current monotonic DR leadership fencing epoch',
+  );
+
+  private drRegionLeadershipGauge = new Gauge(
+    'stellar_alerts_dr_region_leader',
+    '1 for the region currently holding DR leadership, 0 for standby regions',
   );
 
   /**
@@ -236,11 +283,66 @@ export class PrometheusMetricsService {
   }
 
   /**
+   * Update a worker pool's current concurrency.
+   */
+  setWorkerConcurrency(worker: string, concurrency: number): void {
+    if (!Number.isFinite(concurrency)) return;
+    this.workerConcurrencyGauge.set(`worker="${worker}"`, concurrency);
+  }
+
+  /**
    * Update delivery SLO success rate for a provider (0-100).
    * Typically computed over a 1-hour sliding window.
    */
   setDeliverySloRate(provider: DeliveryProvider, successRatePercent: number): void {
     this.deliverySloGauge.set(`provider="${provider}"`, successRatePercent);
+  }
+
+  /**
+   * Record oracle staleness/latency (seconds since last oracle update).
+   */
+  recordOracleLatency(provider: string, asset: string, latencySeconds: number): void {
+    this.oracleStalenessHistogram.observe(`provider="${provider}",asset="${asset}"`, latencySeconds);
+  }
+
+  /**
+   * Record oracle price divergence percentage relative to CEX benchmark.
+   */
+  recordOracleDivergence(provider: string, asset: string, divergencePercent: number): void {
+    this.oracleDivergenceGauge.set(`provider="${provider}",asset="${asset}"`, divergencePercent);
+  }
+
+  /**
+   * Increment oracle checks counter by status (e.g. 'ok', 'stale', 'divergent', 'error').
+   */
+  incrementOracleChecks(provider: string, asset: string, status: 'ok' | 'stale' | 'divergent' | 'error' | string): void {
+    this.oracleChecksCounter.increment(`provider="${provider}",asset="${asset}",status="${status}"`);
+  }
+
+  /** Update DR replication RPO lag in seconds for a region (e.g. 'standby'). */
+  setDrRpoLagSeconds(region: string, seconds: number): void {
+    if (!Number.isFinite(seconds)) return;
+    this.drRpoLagGauge.set(`region="${region}"`, Math.max(0, seconds));
+  }
+
+  /** Update DR replication lag in ledgers for a region. */
+  setDrLedgerLag(region: string, ledgers: number): void {
+    if (!Number.isFinite(ledgers)) return;
+    this.drLedgerLagGauge.set(`region="${region}"`, Math.max(0, ledgers));
+  }
+
+  /** Update the current monotonic fencing epoch. */
+  setDrFencingEpoch(epoch: number): void {
+    if (!Number.isFinite(epoch)) return;
+    this.drFencingEpochGauge.set('', epoch);
+  }
+
+  /** Mark a region as leader (1) and every other tracked region as standby (0). */
+  setDrRegionLeadership(activeRegion: string, regions: string[] = ['primary', 'secondary']): void {
+    const all = new Set([...regions, activeRegion]);
+    for (const region of all) {
+      this.drRegionLeadershipGauge.set(`region="${region}"`, region === activeRegion ? 1 : 0);
+    }
   }
 
   /**
@@ -260,7 +362,23 @@ export class PrometheusMetricsService {
       '',
       this.activeWorkersGauge.render().join('\n'),
       '',
+      this.workerConcurrencyGauge.render().join('\n'),
+      '',
       this.deliverySloGauge.render().join('\n'),
+      '',
+      this.oracleStalenessHistogram.render().join('\n'),
+      '',
+      this.oracleDivergenceGauge.render().join('\n'),
+      '',
+      this.oracleChecksCounter.render().join('\n'),
+      '',
+      this.drRpoLagGauge.render().join('\n'),
+      '',
+      this.drLedgerLagGauge.render().join('\n'),
+      '',
+      this.drFencingEpochGauge.render().join('\n'),
+      '',
+      this.drRegionLeadershipGauge.render().join('\n'),
       '',
     ].join('\n');
   }
@@ -275,7 +393,15 @@ export class PrometheusMetricsService {
     this.deliveryCounterByOutcome.reset();
     this.queueDepthGauge.reset();
     this.activeWorkersGauge.reset();
+    this.workerConcurrencyGauge.reset();
     this.deliverySloGauge.reset();
+    this.oracleStalenessHistogram.reset();
+    this.oracleDivergenceGauge.reset();
+    this.oracleChecksCounter.reset();
+    this.drRpoLagGauge.reset();
+    this.drLedgerLagGauge.reset();
+    this.drFencingEpochGauge.reset();
+    this.drRegionLeadershipGauge.reset();
   }
 }
 

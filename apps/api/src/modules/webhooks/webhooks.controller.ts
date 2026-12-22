@@ -1,5 +1,10 @@
 import { FastifyRequest, FastifyReply } from 'fastify';
-import { webhookParamsSchema, listWebhookLogsQuerySchema } from './webhooks.schema';
+import {
+  webhookParamsSchema,
+  listWebhookLogsQuerySchema,
+  certificationRunSchema,
+} from './webhooks.schema';
+import { webhookCertificationSuite } from './certification-suite.service';
 import { validateWebhookRegistration } from './webhook.validator';
 import { webhooksService } from './webhooks.service';
 import { CursorError } from '../../utils/pagination';
@@ -42,6 +47,30 @@ export class WebhooksController {
     }
   }
 
+  /**
+   * Rotates a webhook's signing secret (#721). The new secret is returned
+   * once in the response body; the previous secret keeps verifying for
+   * SECRET_ROTATION_GRACE_PERIOD_MS so in-flight subscriber deployments
+   * don't start failing signature checks mid-rotation.
+   */
+  async rotateSecret(request: FastifyRequest, reply: FastifyReply) {
+    const parsed = webhookParamsSchema.safeParse(request.params);
+    if (!parsed.success) {
+      throw zodValidationError(parsed, 'Invalid parameters');
+    }
+
+    try {
+      const userId = (request as any).user.id;
+      const result = await webhooksService.rotateSecret(parsed.data.id, userId);
+      return reply.status(200).send({ success: true, rotation: result });
+    } catch (error: any) {
+      if (error.message === 'Webhook not found') {
+        throw new NotFoundError(error.message);
+      }
+      throw error;
+    }
+  }
+
   async testWebhook(request: FastifyRequest, reply: FastifyReply) {
     const parsed = webhookParamsSchema.safeParse(request.params);
     if (!parsed.success) {
@@ -58,6 +87,25 @@ export class WebhooksController {
       }
       throw error;
     }
+  }
+
+  /** Runs the ten-probe certification suite against a subscriber's receiver (#1039). */
+  async runCertification(request: FastifyRequest, reply: FastifyReply) {
+    const parsed = certificationRunSchema.safeParse(request.body);
+    if (!parsed.success) {
+      throw zodValidationError(parsed, 'Invalid certification request');
+    }
+
+    const userId = (request as any).user.id;
+    const report = await webhookCertificationSuite.run({
+      userId,
+      ...parsed.data,
+    });
+    return reply.send({
+      success: report.certified,
+      score: report.score,
+      report,
+    });
   }
 
   async getWebhookLogs(request: FastifyRequest, reply: FastifyReply) {

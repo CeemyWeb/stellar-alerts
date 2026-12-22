@@ -1,4 +1,5 @@
-import { bulkImportService, parseCsvWallets, BulkImportItem } from './bulk-import.service';\nimport { FastifyRequest, FastifyReply } from 'fastify';
+import { bulkImportService, parseCsvWallets, BulkImportItem } from './bulk-import.service';
+import { FastifyRequest, FastifyReply } from 'fastify';
 import type { WalletDTO } from '@stellar-alerts/shared';
 import {
   createWalletSchema,
@@ -8,8 +9,9 @@ import {
   updateWalletTagsSchema,
 } from './wallets.schema';
 import { walletsService } from './wallets.service';
+import { requireWorkspacePermission, resolveWorkspaceContext } from '../../middleware/workspace-auth.middleware';
 import { CursorError } from '../../utils/pagination';
-import { ConflictError, NotFoundError, ValidationError, zodValidationError } from '../../lib/errors';
+import { AuthenticationError, ConflictError, NotFoundError, ValidationError, zodValidationError } from '../../lib/errors';
 
 export class WalletsController {
   async addWallet(request: FastifyRequest, reply: FastifyReply) {
@@ -18,7 +20,15 @@ export class WalletsController {
       throw zodValidationError(parsed, 'Invalid payload');
     }
 
-    const userId = (request as any).user.id;
+    const userId = request.user!.id;
+    let workspaceId: string | undefined;
+    if (request.headers['x-workspace-id']) {
+      if (request.authMethod !== 'jwt') throw new AuthenticationError('A user session is required.');
+      if (parsed.data.zkProof) throw new ValidationError('Anonymous wallets cannot be added to a workspace.');
+      await resolveWorkspaceContext(request);
+      await requireWorkspacePermission('wallets:manage')(request);
+      workspaceId = request.workspaceContext!.workspaceId;
+    }
     try {
       const wallet = await walletsService.addWallet(
         userId,
@@ -26,7 +36,8 @@ export class WalletsController {
         parsed.data.label,
         parsed.data.tags,
         parsed.data.zkProof,
-        parsed.data.publicSignals
+        parsed.data.publicSignals,
+        workspaceId
       );
       return reply.status(201).send({ success: true, wallet });
     } catch (error: any) {
@@ -147,7 +158,10 @@ export class WalletsController {
   }
 
   async bulkImport(request: FastifyRequest, reply: FastifyReply) {
-    const userId = (request as any).user?.id || 'anonymous';
+    const userId = request.user?.id;
+    if (!userId) {
+      throw new AuthenticationError('User not authenticated');
+    }
     const body = request.body as any;
     let items: BulkImportItem[] = [];
 
@@ -171,6 +185,6 @@ export class WalletsController {
     const result = await bulkImportService.importWallets(userId, items);
     return reply.status(200).send({ success: true, ...result });
   }
-\n}
+}
 
 export const walletsController = new WalletsController();
